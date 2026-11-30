@@ -173,7 +173,7 @@ data class HudSettings(
     val providerModels: Map<String, String> = emptyMap(),
     val customEndpointUrl: String = TranslationProvider.CUSTOM_OPENAI.defaultEndpoint,
     val scanIntervalMs: Long = 1300L,
-    val hudOpacity: Float = 0.88f,
+    val hudOpacity: Float = 0.96f,
     val hudFontSizeSp: Float = 15f,
     val showOriginalText: Boolean = false,
     val ghostMode: Boolean = false

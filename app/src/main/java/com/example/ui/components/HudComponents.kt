@@ -486,13 +486,12 @@ fun LiveHudPreviewCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            InPlaceMockBadge(text = "Буры", opacity = settings.hudOpacity)
-                            InPlaceMockBadge(text = "Шанс крита", opacity = settings.hudOpacity)
-                            InPlaceMockBadge(text = "Сброс", opacity = settings.hudOpacity)
+                            InPlaceMockBadge(text = "Буры")
+                            InPlaceMockBadge(text = "Шанс крита")
+                            InPlaceMockBadge(text = "Сброс")
                         }
                         InPlaceMockBadge(
-                            text = "Авто-нажатия: 2/сек. Каждое нажатие наносит 1% урона.",
-                            opacity = settings.hudOpacity
+                            text = "Авто-нажатия: 2/сек. Каждое нажатие наносит 1% урона."
                         )
                     }
                 }
@@ -502,11 +501,11 @@ fun LiveHudPreviewCard(
 }
 
 @Composable
-private fun InPlaceMockBadge(text: String, opacity: Float) {
+private fun InPlaceMockBadge(text: String) {
     Surface(
         shape = RoundedCornerShape(7.dp),
-        color = MaterialTheme.colorScheme.background.copy(alpha = opacity.coerceAtLeast(0.84f)),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+        color = MaterialTheme.colorScheme.background,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
     ) {
         Text(
             text = text,

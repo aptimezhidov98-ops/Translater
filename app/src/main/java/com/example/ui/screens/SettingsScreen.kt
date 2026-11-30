@@ -197,13 +197,13 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "Прозрачность подложки: ${(settings.hudOpacity * 100).roundToInt()}%",
+                            text = "Непрозрачность отдельного окна: ${(settings.hudOpacity * 100).roundToInt()}%",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Slider(
-                            value = settings.hudOpacity,
+                            value = settings.hudOpacity.coerceIn(0.70f, 1.0f),
                             onValueChange = onHudOpacityChange,
-                            valueRange = 0.35f..1.0f,
+                            valueRange = 0.70f..1.0f,
                             modifier = Modifier.testTag("hud_opacity_slider")
                         )
 

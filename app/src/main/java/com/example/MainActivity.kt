@@ -83,7 +83,6 @@ private fun LinguaHudApp(viewModel: MainViewModel = viewModel()) {
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val serviceStatus by viewModel.serviceStatus.collectAsStateWithLifecycle()
-    val latestTranslation by viewModel.latestTranslation.collectAsStateWithLifecycle()
     val apiKeyTestState by viewModel.apiKeyTestState.collectAsStateWithLifecycle()
     val screenshotTestState by viewModel.screenshotTestState.collectAsStateWithLifecycle()
     val downloadedModels by viewModel.downloadedModelCodes.collectAsStateWithLifecycle()
@@ -217,7 +216,6 @@ private fun LinguaHudApp(viewModel: MainViewModel = viewModel()) {
                 AppTab.HOME -> HomeScreen(
                     settings = settings,
                     serviceStatus = serviceStatus,
-                    latestTranslation = latestTranslation,
                     screenshotTestState = screenshotTestState,
                     hasOverlayPermission = hasOverlayPermission,
                     hasNotificationPermission = hasNotificationPermission,

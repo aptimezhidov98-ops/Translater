@@ -301,8 +301,8 @@ class TranslationEngineManager {
             val box = block.boundingBox ?: return@mapNotNull null
             if (raw.length < 2 || !raw.any { it.isLetter() }) return@mapNotNull null
 
-            val padX = 6
-            val padY = 4
+            val padX = max(8, (box.height() * 0.12f).roundToInt()).coerceAtMost(22)
+            val padY = max(6, (box.height() * 0.15f).roundToInt()).coerceAtMost(18)
             val screenRect = Rect(
                 ((box.left - padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
                 ((box.top + cropTopPx - padY) * scaleY).roundToInt().coerceIn(0, screenHeight),
@@ -326,37 +326,50 @@ class TranslationEngineManager {
     private fun sampleSurroundingColor(bitmap: Bitmap, box: Rect): Int {
         val w = bitmap.width
         val h = bitmap.height
-        val samplePoints = listOf(
-            (box.left - 3).coerceIn(0, w - 1) to (box.top - 3).coerceIn(0, h - 1),
-            (box.right + 3).coerceIn(0, w - 1) to (box.top - 3).coerceIn(0, h - 1),
-            (box.left - 3).coerceIn(0, w - 1) to (box.bottom + 3).coerceIn(0, h - 1),
-            (box.right + 3).coerceIn(0, w - 1) to (box.bottom + 3).coerceIn(0, h - 1),
-            ((box.left + box.right) / 2).coerceIn(0, w - 1) to (box.top - 4).coerceIn(0, h - 1),
-            ((box.left + box.right) / 2).coerceIn(0, w - 1) to (box.bottom + 4).coerceIn(0, h - 1)
-        )
-        var rSum = 0L
-        var gSum = 0L
-        var bSum = 0L
-        for ((x, y) in samplePoints) {
-            val c = bitmap.getPixel(x, y)
-            rSum += Color.red(c)
-            gSum += Color.green(c)
-            bSum += Color.blue(c)
+        val marginX = 5
+        val marginY = 4
+
+        val topY = (box.top - marginY).coerceIn(0, h - 1)
+        val bottomY = (box.bottom + marginY).coerceIn(0, h - 1)
+        val leftX = (box.left - marginX).coerceIn(0, w - 1)
+        val rightX = (box.right + marginX).coerceIn(0, w - 1)
+
+        val rSamples = ArrayList<Int>(24)
+        val gSamples = ArrayList<Int>(24)
+        val bSamples = ArrayList<Int>(24)
+
+        fun addSample(x: Int, y: Int) {
+            val c = bitmap.getPixel(x.coerceIn(0, w - 1), y.coerceIn(0, h - 1))
+            rSamples.add(Color.red(c))
+            gSamples.add(Color.green(c))
+            bSamples.add(Color.blue(c))
         }
-        val n = samplePoints.size
-        return Color.argb(
-            240,
-            (rSum / n).toInt().coerceIn(0, 255),
-            (gSum / n).toInt().coerceIn(0, 255),
-            (bSum / n).toInt().coerceIn(0, 255)
-        )
+
+        val hSteps = 6
+        for (i in 0..hSteps) {
+            val x = box.left + ((box.width() * i) / hSteps)
+            addSample(x, topY)
+            addSample(x, bottomY)
+        }
+        val vSteps = 4
+        for (i in 0..vSteps) {
+            val y = box.top + ((box.height() * i) / vSteps)
+            addSample(leftX, y)
+            addSample(rightX, y)
+        }
+
+        rSamples.sort()
+        gSamples.sort()
+        bSamples.sort()
+        val mid = rSamples.size / 2
+        return Color.argb(255, rSamples[mid], gSamples[mid], bSamples[mid])
     }
 
     private fun pickContrastColor(bgColor: Int): Int {
         val luminance = (0.299 * Color.red(bgColor) +
             0.587 * Color.green(bgColor) +
             0.114 * Color.blue(bgColor)) / 255.0
-        return if (luminance > 0.58) Color.parseColor("#0F172A") else Color.parseColor("#F8FAFC")
+        return if (luminance > 0.56) Color.parseColor("#0F172A") else Color.WHITE
     }
 
     suspend fun testProviderConnection(settings: HudSettings): String {

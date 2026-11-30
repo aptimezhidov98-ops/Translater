@@ -72,7 +72,6 @@ import com.example.model.ServiceStatus
 import com.example.model.SourceLanguage
 import com.example.model.TargetLanguage
 import com.example.model.TranslationProvider
-import com.example.model.TranslationRecord
 import com.example.ui.components.CaptureZoneSelectorCard
 import com.example.ui.components.LanguagePairCard
 import com.example.ui.components.OverlayModeSelectorCard
@@ -83,7 +82,6 @@ import com.example.ui.components.TargetLanguageSheet
 fun HomeScreen(
     settings: HudSettings,
     serviceStatus: ServiceStatus,
-    latestTranslation: TranslationRecord?,
     screenshotTestState: ScreenshotTestState,
     hasOverlayPermission: Boolean,
     hasNotificationPermission: Boolean,
@@ -149,12 +147,6 @@ fun HomeScreen(
                     selectedMode = settings.overlayDisplayMode,
                     onModeSelected = onOverlayModeSelected
                 )
-            }
-
-            if (latestTranslation != null) {
-                item {
-                    LiveLastTranslationCard(record = latestTranslation)
-                }
             }
 
             item {
@@ -551,54 +543,6 @@ private fun PermissionStatusChip(
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1
             )
-        }
-    }
-}
-
-@Composable
-private fun LiveLastTranslationCard(record: TranslationRecord) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Последний перевод с экрана",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f)
-                )
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surface
-                ) {
-                    Text(
-                        text = "${record.detectedLang} → ${record.targetLang}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = record.translatedText,
-                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            if (record.originalText.isNotBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = record.originalText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
         }
     }
 }

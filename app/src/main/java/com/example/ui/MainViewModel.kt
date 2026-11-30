@@ -23,7 +23,6 @@ import com.example.model.ServiceStatus
 import com.example.model.SourceLanguage
 import com.example.model.TargetLanguage
 import com.example.model.TranslationProvider
-import com.example.model.TranslationRecord
 import com.example.service.ScreenTranslatorService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +48,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val serviceStatus: StateFlow<ServiceStatus> = LiveTranslatorHub.serviceStatus
-    val latestTranslation: StateFlow<TranslationRecord?> = LiveTranslatorHub.latestTranslation
 
     private val _apiKeyTestState = MutableStateFlow<ApiKeyTestState>(ApiKeyTestState.Idle)
     val apiKeyTestState: StateFlow<ApiKeyTestState> = _apiKeyTestState.asStateFlow()
@@ -204,7 +202,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 when (outcome) {
                     is ScreenAnalysisOutcome.Translated -> {
-                        LiveTranslatorHub.pushTranslation(outcome.record)
                         _screenshotTestState.value = ScreenshotTestState.Success(outcome.record)
                     }
                     ScreenAnalysisOutcome.NoTextFound -> {

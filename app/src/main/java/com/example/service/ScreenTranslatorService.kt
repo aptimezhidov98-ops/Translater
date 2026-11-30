@@ -185,7 +185,7 @@ class ScreenTranslatorService : Service() {
                 updateRunningState(isTranslating = false)
                 updateOverlayForPauseState()
                 updateNotification()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -215,10 +215,15 @@ class ScreenTranslatorService : Service() {
                 }
 
                 startCaptureSession(resultCode, resultData)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             else -> return START_NOT_STICKY
         }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        stopTranslatorAndSelf()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -234,10 +239,12 @@ class ScreenTranslatorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
         cleanupResources()
+        LiveTranslatorHub.updateServiceStatus(ServiceStatus.Idle)
         serviceScope.cancel()
         engineManager.release()
+        super.onDestroy()
     }
 
     private fun startForegroundWithType(notification: Notification) {
@@ -492,7 +499,6 @@ class ScreenTranslatorService : Service() {
 
             return when (outcome) {
                 is ScreenAnalysisOutcome.Translated -> {
-                    LiveTranslatorHub.pushTranslation(outcome.record)
                     showTranslationInFloatingCard(outcome.record)
                     CycleResult(
                         newVisualSig = finalSig,
@@ -554,11 +560,17 @@ class ScreenTranslatorService : Service() {
                 return CycleResult()
             }
 
-            // Settle briefly, then hide patches for ~90ms to read unobstructed original game text
+            // Settle briefly, then hide patches for ~95ms to read unobstructed original game text
             delay(240L)
             inPlaceOverlayView?.visibility = View.INVISIBLE
             delay(95L)
             val cleanBitmap = captureLatestBitmap()
+            if (!serviceScope.isActive || isPaused || mediaProjection == null) {
+                inPlaceOverlayView?.clearPatches()
+                inPlaceOverlayView?.visibility = View.VISIBLE
+                cleanBitmap?.recycle()
+                return CycleResult()
+            }
             inPlaceOverlayView?.visibility = View.VISIBLE
 
             if (cleanBitmap == null) return CycleResult()
@@ -585,7 +597,6 @@ class ScreenTranslatorService : Service() {
                 screenHeight = screenHeight
             )
 
-            // Recompute probe signature after obtaining fresh clean screen + current patches
             val combinedRawText = blocks.joinToString("\n") { it.text }.trim()
             if (combinedRawText.isBlank()) {
                 activePatchRects = emptyList()
@@ -607,7 +618,6 @@ class ScreenTranslatorService : Service() {
 
             activePatchRects = inPlaceOutcome.patches.map { it.screenRect }
             inPlaceOverlayView?.setPatches(inPlaceOutcome.patches)
-            inPlaceOutcome.summaryRecord?.let { LiveTranslatorHub.pushTranslation(it) }
 
             // Compute next probe signature masking newly placed patches so steady screen won't re-trigger
             val postBitmap = captureLatestBitmap()
@@ -637,7 +647,6 @@ class ScreenTranslatorService : Service() {
 
             return CycleResult(newVisualSig = nextProbeSig, newRawText = combinedRawText)
         } catch (e: CancellationException) {
-            inPlaceOverlayView?.visibility = View.VISIBLE
             throw e
         } catch (e: Exception) {
             inPlaceOverlayView?.visibility = View.VISIBLE
@@ -1029,7 +1038,7 @@ class ScreenTranslatorService : Service() {
     }
 
     private fun applyHudStyling(settings: HudSettings) {
-        val alpha = (settings.hudOpacity.coerceIn(0.35f, 1f) * 255).roundToInt()
+        val alpha = (settings.hudOpacity.coerceIn(0.70f, 1f) * 255).roundToInt()
         cardBackground?.setColor(Color.argb(alpha, 15, 23, 42))
         translatedTextView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.hudFontSizeSp)
         badgeTextView?.text = "LINGUAHUD • ${settings.sourceLanguage.badge} → ${settings.targetLanguage.badge}"
@@ -1176,6 +1185,7 @@ class ScreenTranslatorService : Service() {
     }
 
     private fun stopTranslatorAndSelf() {
+        mainHandler.removeCallbacksAndMessages(null)
         cleanupResources()
         LiveTranslatorHub.updateServiceStatus(ServiceStatus.Idle)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1184,9 +1194,9 @@ class ScreenTranslatorService : Service() {
 
     private fun removeFloatingCard() {
         floatingCardRoot?.let { view ->
-            if (view.isAttachedToWindow) {
-                runCatching { windowManager?.removeView(view) }
-            }
+            view.visibility = View.GONE
+            runCatching { windowManager?.removeViewImmediate(view) }
+                .onFailure { runCatching { windowManager?.removeView(view) } }
         }
         floatingCardRoot = null
         floatingCardParams = null
@@ -1202,17 +1212,18 @@ class ScreenTranslatorService : Service() {
     private fun removeInPlaceOverlay() {
         activePatchRects = emptyList()
         inPlaceOverlayView?.let { view ->
-            if (view.isAttachedToWindow) {
-                runCatching { windowManager?.removeView(view) }
-            }
+            view.clearPatches()
+            view.visibility = View.GONE
+            runCatching { windowManager?.removeViewImmediate(view) }
+                .onFailure { runCatching { windowManager?.removeView(view) } }
         }
         inPlaceOverlayView = null
         inPlaceOverlayParams = null
 
         miniPillRoot?.let { view ->
-            if (view.isAttachedToWindow) {
-                runCatching { windowManager?.removeView(view) }
-            }
+            view.visibility = View.GONE
+            runCatching { windowManager?.removeViewImmediate(view) }
+                .onFailure { runCatching { windowManager?.removeView(view) } }
         }
         miniPillRoot = null
         miniPillParams = null

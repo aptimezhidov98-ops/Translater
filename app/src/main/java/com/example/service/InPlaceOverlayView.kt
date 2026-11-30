@@ -20,24 +20,23 @@ import kotlin.math.roundToInt
 class InPlaceOverlayView(context: Context) : View(context) {
 
     private var patches: List<InPlaceTextPatch> = emptyList()
-    private var hudOpacity: Float = 0.94f
     private var baseMaxFontSp: Float = 15f
+    private val viewLocation = IntArray(2)
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dpToPx(1f)
-        color = Color.argb(95, 56, 189, 248)
+        strokeWidth = dpToPx(0.75f)
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
 
     private val tempRectF = RectF()
-    private val cornerRadius = dpToPx(6f)
-    private val innerPadding = dpToPx(4f)
+    private val cornerRadius = dpToPx(5f)
+    private val innerPadding = dpToPx(3f)
 
     fun setPatches(newPatches: List<InPlaceTextPatch>) {
         patches = newPatches
@@ -45,7 +44,7 @@ class InPlaceOverlayView(context: Context) : View(context) {
     }
 
     fun updateStyle(opacity: Float, fontSizeSp: Float) {
-        hudOpacity = opacity.coerceIn(0.65f, 1.0f)
+        // In-place patches stay 100% opaque so original text underneath never shows through
         baseMaxFontSp = fontSizeSp
         invalidate()
     }
@@ -61,24 +60,33 @@ class InPlaceOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (patches.isEmpty()) return
 
+        getLocationOnScreen(viewLocation)
+        val offsetX = -viewLocation[0].toFloat()
+        val offsetY = -viewLocation[1].toFloat()
+
         for (patch in patches) {
             val rect = patch.screenRect
             if (rect.width() <= 4 || rect.height() <= 4) continue
 
-            // Ensure high opacity so original text behind patch is cleanly hidden
-            val alpha = (max(0.84f, hudOpacity) * 255).roundToInt().coerceIn(210, 255)
-            bgPaint.color = Color.argb(
-                alpha,
-                Color.red(patch.backgroundColor),
-                Color.green(patch.backgroundColor),
-                Color.blue(patch.backgroundColor)
-            )
+            val r = Color.red(patch.backgroundColor)
+            val g = Color.green(patch.backgroundColor)
+            val b = Color.blue(patch.backgroundColor)
+
+            // 100% opaque solid fill using the sampled surrounding background color
+            bgPaint.color = Color.argb(255, r, g, b)
+
+            val isLightText = Color.luminance(patch.textColor) > 0.5f
+            borderPaint.color = if (isLightText) {
+                Color.argb(42, 255, 255, 255)
+            } else {
+                Color.argb(42, 15, 23, 42)
+            }
 
             tempRectF.set(
-                rect.left.toFloat(),
-                rect.top.toFloat(),
-                rect.right.toFloat(),
-                rect.bottom.toFloat()
+                rect.left.toFloat() + offsetX,
+                rect.top.toFloat() + offsetY,
+                rect.right.toFloat() + offsetX,
+                rect.bottom.toFloat() + offsetY
             )
             canvas.drawRoundRect(tempRectF, cornerRadius, cornerRadius, bgPaint)
             canvas.drawRoundRect(tempRectF, cornerRadius, cornerRadius, borderPaint)
@@ -93,8 +101,8 @@ class InPlaceOverlayView(context: Context) : View(context) {
                 availHeight = availHeight
             )
 
-            val yOffset = rect.top + innerPadding + max(0f, (availHeight - fittedLayout.height) / 2f)
-            canvas.withTranslation(rect.left + innerPadding, yOffset) {
+            val yOffset = tempRectF.top + innerPadding + max(0f, (availHeight - fittedLayout.height) / 2f)
+            canvas.withTranslation(tempRectF.left + innerPadding, yOffset) {
                 fittedLayout.draw(this)
             }
         }
@@ -105,9 +113,10 @@ class InPlaceOverlayView(context: Context) : View(context) {
         availWidth: Int,
         availHeight: Int
     ): StaticLayout {
-        val minSizePx = spToPx(8.5f)
-        val maxSizePx = min(spToPx(baseMaxFontSp + 2f), max(minSizePx, availHeight * 0.78f))
+        val minSizePx = spToPx(7.5f)
+        val maxSizePx = min(spToPx(baseMaxFontSp + 2f), max(minSizePx, availHeight * 0.80f))
         var currentSize = maxSizePx
+        val stepPx = dpToPx(0.5f)
         val alignment = if (text.length < 28 && !text.contains('\n')) {
             Layout.Alignment.ALIGN_CENTER
         } else {
@@ -125,7 +134,7 @@ class InPlaceOverlayView(context: Context) : View(context) {
             if (layout.height <= availHeight) {
                 return layout
             }
-            currentSize -= dpToPx(1f)
+            currentSize -= stepPx
         }
 
         textPaint.textSize = minSizePx

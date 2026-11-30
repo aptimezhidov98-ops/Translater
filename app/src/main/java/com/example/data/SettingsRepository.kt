@@ -29,15 +29,8 @@ object LiveTranslatorHub {
     private val _serviceStatus = MutableStateFlow<ServiceStatus>(ServiceStatus.Idle)
     val serviceStatus: StateFlow<ServiceStatus> = _serviceStatus.asStateFlow()
 
-    private val _latestTranslation = MutableStateFlow<TranslationRecord?>(null)
-    val latestTranslation: StateFlow<TranslationRecord?> = _latestTranslation.asStateFlow()
-
     fun updateServiceStatus(status: ServiceStatus) {
         _serviceStatus.value = status
-    }
-
-    fun pushTranslation(record: TranslationRecord) {
-        _latestTranslation.value = record
     }
 }
 
@@ -94,7 +87,7 @@ class SettingsRepository(private val context: Context) {
             customEndpointUrl = prefs[Keys.CUSTOM_ENDPOINT]
                 ?: TranslationProvider.CUSTOM_OPENAI.defaultEndpoint,
             scanIntervalMs = prefs[Keys.SCAN_INTERVAL] ?: 1300L,
-            hudOpacity = prefs[Keys.HUD_OPACITY] ?: 0.88f,
+            hudOpacity = (prefs[Keys.HUD_OPACITY] ?: 0.96f).coerceIn(0.70f, 1.0f),
             hudFontSizeSp = prefs[Keys.HUD_FONT_SIZE] ?: 15f,
             showOriginalText = prefs[Keys.SHOW_ORIGINAL] ?: false,
             ghostMode = prefs[Keys.GHOST_MODE] ?: false
@@ -152,7 +145,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun updateHudOpacity(opacity: Float) {
-        context.dataStore.edit { it[Keys.HUD_OPACITY] = opacity.coerceIn(0.35f, 1.0f) }
+        context.dataStore.edit { it[Keys.HUD_OPACITY] = opacity.coerceIn(0.70f, 1.0f) }
     }
 
     suspend fun updateHudFontSize(fontSizeSp: Float) {
