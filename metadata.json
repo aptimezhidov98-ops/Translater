@@ -1,0 +1,6 @@
+{
+  "name": "LinguaHUD",
+  "description": "Automatic real-time screen translator and floating subtitle HUD for games and apps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

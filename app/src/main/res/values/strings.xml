@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">LinguaHUD</string>
+    <string name="hero_banner_desc">Футуристический HUD-интерфейс перевода экрана</string>
+    <string name="empty_history_desc">Иллюстрация игровой консоли с облачками субтитров</string>
+    <string name="notif_channel_name">Автоперевод экрана</string>
+    <string name="notif_channel_desc">Показывает статус автоматического распознавания и перевода экрана</string>
+    <string name="notif_title_active">LinguaHUD активен</string>
+    <string name="notif_title_paused">LinguaHUD на паузе</string>
+    <string name="notif_text_watching">Автоматический перевод экрана включён</string>
+    <string name="notif_text_paused">Нажмите «Продолжить», чтобы возобновить перевод</string>
+    <string name="notif_action_pause">Пауза</string>
+    <string name="notif_action_resume">Продолжить</string>
+    <string name="notif_action_stop">Остановить</string>
+</resources>
