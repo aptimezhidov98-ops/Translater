@@ -93,7 +93,6 @@ fun SettingsScreen(
     onProviderModelChange: (TranslationProvider, String) -> Unit,
     onCustomEndpointChange: (String) -> Unit,
     onTestConnection: () -> Unit,
-    onScanIntervalChange: (Long) -> Unit,
     onHudOpacityChange: (Float) -> Unit,
     onInPlaceBgOpacityChange: (Float) -> Unit,
     onHudFontSizeChange: (Float) -> Unit,
@@ -153,23 +152,15 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Скорость авто-сканирования",
+                                text = "Реакция на новый текст",
                                 style = MaterialTheme.typography.titleMedium
                             )
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        val seconds = (settings.scanIntervalMs / 100f).roundToInt() / 10f
                         Text(
-                            text = "Проверка экрана каждые ${seconds} с (только при изменении текста)",
+                            text = "Без задержки по таймеру: перевод появляется сразу при смене текста на экране, а уже переведённые фразы не перерисовываются и не меняют формулировку, пока исходный текст остаётся прежним.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Slider(
-                            value = settings.scanIntervalMs.toFloat().coerceIn(500f, 3000f),
-                            onValueChange = { onScanIntervalChange(it.roundToInt().toLong()) },
-                            valueRange = 500f..3000f,
-                            steps = 9,
-                            modifier = Modifier.testTag("scan_interval_slider")
                         )
                     }
                 }

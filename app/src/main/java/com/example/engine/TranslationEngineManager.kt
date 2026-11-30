@@ -126,6 +126,73 @@ class TranslationEngineManager {
     }
     private val translatorCache = ConcurrentHashMap<String, com.google.mlkit.nl.translate.Translator>()
 
+    private data class CachedTranslationEntry(
+        val rawText: String,
+        val normalizedText: String,
+        val translatedText: String,
+        val detectedLang: String
+    )
+
+    private val sessionCacheLock = Any()
+    private val sessionBucketMaps = HashMap<String, LinkedHashMap<String, CachedTranslationEntry>>()
+
+    private fun sessionBucketKey(settings: HudSettings): String =
+        "${settings.provider.id}|${settings.sourceLanguage.code}|${settings.targetLanguage.code}"
+
+    private fun lookupSessionTranslation(rawText: String, settings: HudSettings): CachedTranslationEntry? {
+        val norm = normalizeForComparison(rawText)
+        if (norm.isBlank()) return null
+        val bucketKey = sessionBucketKey(settings)
+        synchronized(sessionCacheLock) {
+            val map = sessionBucketMaps[bucketKey] ?: return null
+            map[norm]?.let { exact ->
+                if (extractDigitsSignature(exact.rawText) == extractDigitsSignature(rawText)) {
+                    return exact
+                }
+            }
+            val entries = map.values.toList()
+            for (i in entries.indices.reversed()) {
+                val entry = entries[i]
+                if (isBlockTextEquivalent(entry.rawText, rawText)) {
+                    return entry
+                }
+            }
+            return null
+        }
+    }
+
+    private fun putSessionTranslation(
+        rawText: String,
+        translatedText: String,
+        detectedLang: String,
+        settings: HudSettings
+    ) {
+        val norm = normalizeForComparison(rawText)
+        if (norm.isBlank() || translatedText.isBlank()) return
+        val bucketKey = sessionBucketKey(settings)
+        synchronized(sessionCacheLock) {
+            val map = sessionBucketMaps.getOrPut(bucketKey) {
+                object : LinkedHashMap<String, CachedTranslationEntry>(64, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTranslationEntry>?): Boolean {
+                        return size > 160
+                    }
+                }
+            }
+            map[norm] = CachedTranslationEntry(
+                rawText = rawText,
+                normalizedText = norm,
+                translatedText = translatedText,
+                detectedLang = detectedLang
+            )
+        }
+    }
+
+    fun clearSessionTranslationCache() {
+        synchronized(sessionCacheLock) {
+            sessionBucketMaps.clear()
+        }
+    }
+
     private fun requireKey(settings: HudSettings): String {
         val key = settings.activeApiKey()
         if (settings.provider.requiresApiKey && key.isBlank()) {
@@ -333,6 +400,28 @@ class TranslationEngineManager {
             abs(a.height() - b.height()) <= 36
     }
 
+    private fun rectsHaveHighOverlap(a: Rect, b: Rect): Boolean {
+        return abs(a.centerX() - b.centerX()) <= 16 &&
+            abs(a.centerY() - b.centerY()) <= 16 &&
+            abs(a.width() - b.width()) <= 20 &&
+            abs(a.height() - b.height()) <= 18
+    }
+
+    fun rectsOverlapSubstantially(a: Rect, b: Rect): Boolean {
+        if (rectsAreClose(a, b)) return true
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = minOf(a.right, b.right)
+        val bottom = minOf(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return false
+        val interArea = (right - left).toLong() * (bottom - top).toLong()
+        val minArea = minOf(
+            a.width().coerceAtLeast(1).toLong() * a.height().coerceAtLeast(1).toLong(),
+            b.width().coerceAtLeast(1).toLong() * b.height().coerceAtLeast(1).toLong()
+        )
+        return interArea * 100L >= minArea * 35L
+    }
+
     fun isBlockTextEquivalent(prevRaw: String, currRaw: String): Boolean {
         val normA = normalizeForComparison(prevRaw)
         val normB = normalizeForComparison(currRaw)
@@ -343,16 +432,68 @@ class TranslationEngineManager {
         val digitsB = extractDigitsSignature(currRaw)
         if (digitsA != digitsB) return false
 
-        if (normA.length >= 6 && normB.length >= 6 && editDistanceAtMostOne(normA, normB)) {
-            return true
+        val spacelessA = normA.replace(" ", "")
+        val spacelessB = normB.replace(" ", "")
+        if (spacelessA == spacelessB) return true
+
+        val minSpaceless = minOf(spacelessA.length, spacelessB.length)
+        val maxSpaceless = max(spacelessA.length, spacelessB.length)
+        if (minSpaceless >= 6) {
+            val dist = boundedLevenshtein(spacelessA, spacelessB, maxAllowed = 2)
+            if (dist in 0..1) return true
+            if (dist == 2 && minSpaceless >= 12 && dist.toFloat() / maxSpaceless.toFloat() <= 0.15f) {
+                return true
+            }
         }
-        val tokensA = normA.split(" ").filter { it.length >= 2 }.toSet()
-        val tokensB = normB.split(" ").filter { it.length >= 2 }.toSet()
-        if (tokensA.isNotEmpty() && tokensB.isNotEmpty()) {
-            val jaccard = tokensA.intersect(tokensB).size.toFloat() / tokensA.union(tokensB).size.toFloat()
-            if (jaccard >= 0.88f) return true
+
+        val tokensA = normA.split(" ").filter { it.length >= 2 }
+        val tokensB = normB.split(" ").filter { it.length >= 2 }
+        if (tokensA.isNotEmpty() && tokensB.isNotEmpty() && abs(tokensA.size - tokensB.size) <= 1) {
+            val usedB = BooleanArray(tokensB.size)
+            var matched = 0
+            for (ta in tokensA) {
+                var hit = false
+                for (j in tokensB.indices) {
+                    if (usedB[j]) continue
+                    val tb = tokensB[j]
+                    if (ta == tb || (minOf(ta.length, tb.length) >= 4 && editDistanceAtMostOne(ta, tb))) {
+                        usedB[j] = true
+                        hit = true
+                        break
+                    }
+                }
+                if (hit) matched++
+            }
+            val denom = max(tokensA.size, tokensB.size)
+            if (matched.toFloat() / denom.toFloat() >= 0.85f) return true
         }
         return false
+    }
+
+    private fun boundedLevenshtein(a: String, b: String, maxAllowed: Int): Int {
+        if (abs(a.length - b.length) > maxAllowed) return maxAllowed + 1
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = curr[0]
+            val ai = a[i - 1]
+            for (j in 1..b.length) {
+                val cost = if (ai == b[j - 1]) 0 else 1
+                val v = minOf(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+                curr[j] = v
+                if (v < rowMin) rowMin = v
+            }
+            if (rowMin > maxAllowed) return maxAllowed + 1
+            val tmp = prev
+            prev = curr
+            curr = tmp
+        }
+        return prev[b.length]
     }
 
     private fun extractDigitsSignature(raw: String): String {
@@ -542,9 +683,25 @@ class TranslationEngineManager {
         settings: HudSettings,
         ocrHint: String? = null
     ): ScreenAnalysisOutcome {
+        val hintText = ocrHint?.trim().orEmpty()
+        if (hintText.isNotBlank()) {
+            lookupSessionTranslation(hintText, settings)?.let { cached ->
+                return ScreenAnalysisOutcome.Translated(
+                    TranslationRecord(
+                        id = UUID.randomUUID().toString(),
+                        originalText = hintText,
+                        translatedText = cached.translatedText,
+                        detectedLang = cached.detectedLang,
+                        targetLang = settings.targetLanguage.badge,
+                        engineUsed = settings.provider.labelRu,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
         val downscaled = downscaleForInference(bitmap, maxSide = 1280)
         try {
-            return when (settings.provider) {
+            val outcome = when (settings.provider) {
                 TranslationProvider.OPENAI -> {
                     translateImageWithOpenAi(downscaled, settings, ocrHint)
                 }
@@ -554,12 +711,38 @@ class TranslationEngineManager {
                     val rawText = ocrHint?.takeIf { it.isNotBlank() }
                         ?: recognizeLocalText(downscaled, settings.sourceLanguage.script, settings.targetLanguage)
                     if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+                    lookupSessionTranslation(rawText, settings)?.let { cached ->
+                        return ScreenAnalysisOutcome.Translated(
+                            TranslationRecord(
+                                id = UUID.randomUUID().toString(),
+                                originalText = rawText,
+                                translatedText = cached.translatedText,
+                                detectedLang = cached.detectedLang,
+                                targetLang = settings.targetLanguage.badge,
+                                engineUsed = settings.provider.labelRu,
+                                timestampMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
                     translateTextViaOpenAiCompatible(rawText, settings)
                 }
                 TranslationProvider.DEEPL -> {
                     val rawText = ocrHint?.takeIf { it.isNotBlank() }
                         ?: recognizeLocalText(downscaled, settings.sourceLanguage.script, settings.targetLanguage)
                     if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+                    lookupSessionTranslation(rawText, settings)?.let { cached ->
+                        return ScreenAnalysisOutcome.Translated(
+                            TranslationRecord(
+                                id = UUID.randomUUID().toString(),
+                                originalText = rawText,
+                                translatedText = cached.translatedText,
+                                detectedLang = cached.detectedLang,
+                                targetLang = settings.targetLanguage.badge,
+                                engineUsed = settings.provider.labelRu,
+                                timestampMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
                     val (detectedLang, list) = translateStringsWithDeepL(listOf(rawText), settings)
                     val item = list.firstOrNull()
                     val itemLang = item?.first ?: detectedLang
@@ -587,6 +770,15 @@ class TranslationEngineManager {
                     translateWithMlKitOffline(downscaled, settings, ocrHint)
                 }
             }
+            if (outcome is ScreenAnalysisOutcome.Translated) {
+                val rec = outcome.record
+                val cacheKeySource = if (hintText.isNotBlank()) hintText else rec.originalText
+                putSessionTranslation(cacheKeySource, rec.translatedText, rec.detectedLang, settings)
+                if (rec.originalText.isNotBlank() && rec.originalText != cacheKeySource) {
+                    putSessionTranslation(rec.originalText, rec.translatedText, rec.detectedLang, settings)
+                }
+            }
+            return outcome
         } finally {
             if (downscaled !== bitmap) {
                 downscaled.recycle()
@@ -715,68 +907,156 @@ class TranslationEngineManager {
     ): InPlaceTranslationOutcome? {
         if (currBlocks.isEmpty()) return InPlaceTranslationOutcome(emptyList(), null)
 
-        if (forceAll || activePatches.isEmpty()) {
-            onBeforeTranslate()
-            return translateInPlaceBlocks(blocks = currBlocks, settings = settings)
-        }
-
         val usedPrev = BooleanArray(activePatches.size)
         val reusedByIdx = HashMap<Int, InPlaceTextPatch>()
-        val changedItems = ArrayList<Pair<Int, RecognizedBlock>>()
+        val cachedByIdx = HashMap<Int, InPlaceTextPatch>()
+        val uncachedItems = ArrayList<Pair<Int, RecognizedBlock>>()
+        var anyRectMovedSignificantly = false
 
         currBlocks.forEachIndexed { idx, block ->
-            var matchIdx = -1
-            for (pIdx in activePatches.indices) {
-                if (usedPrev[pIdx]) continue
-                val prev = activePatches[pIdx]
-                if (rectsAreClose(prev.screenRect, block.screenRect) &&
-                    isBlockTextEquivalent(prev.originalText, block.text)
-                ) {
-                    matchIdx = pIdx
-                    break
+            if (!forceAll && activePatches.isNotEmpty()) {
+                var matchIdx = -1
+                for (pIdx in activePatches.indices) {
+                    if (usedPrev[pIdx]) continue
+                    val prev = activePatches[pIdx]
+                    if (rectsOverlapSubstantially(prev.screenRect, block.screenRect) &&
+                        isBlockTextEquivalent(prev.originalText, block.text)
+                    ) {
+                        matchIdx = pIdx
+                        break
+                    }
+                }
+                if (matchIdx >= 0) {
+                    usedPrev[matchIdx] = true
+                    val prev = activePatches[matchIdx]
+                    val keepPrevRect = rectsHaveHighOverlap(prev.screenRect, block.screenRect)
+                    if (!keepPrevRect) anyRectMovedSignificantly = true
+                    reusedByIdx[idx] = if (keepPrevRect) prev else prev.copy(screenRect = block.screenRect)
+                    return@forEachIndexed
                 }
             }
-            if (matchIdx >= 0) {
-                usedPrev[matchIdx] = true
-                reusedByIdx[idx] = activePatches[matchIdx].copy(screenRect = block.screenRect)
-            } else {
-                changedItems.add(idx to block)
+
+            if (!forceAll) {
+                val cached = lookupSessionTranslation(block.text, settings)
+                if (cached != null) {
+                    cachedByIdx[idx] = InPlaceTextPatch(
+                        screenRect = block.screenRect,
+                        backgroundColor = block.sampledBgColor,
+                        textColor = block.contrastTextColor,
+                        originalText = block.text,
+                        translatedText = cached.translatedText
+                    )
+                    return@forEachIndexed
+                }
+            }
+
+            uncachedItems.add(idx to block)
+        }
+
+        if (uncachedItems.isEmpty() && cachedByIdx.isEmpty()) {
+            val missedCount = activePatches.size - reusedByIdx.size
+            if (!forceAll && !anyRectMovedSignificantly &&
+                (missedCount == 0 || (preserveSingleFlicker && activePatches.size >= 3 && missedCount == 1))
+            ) {
+                return null
+            }
+            if (activePatches.isNotEmpty()) {
+                val surviving = currBlocks.indices.mapNotNull { reusedByIdx[it] }
+                return InPlaceTranslationOutcome(patches = surviving, summaryRecord = null)
             }
         }
 
-        if (changedItems.isEmpty()) {
-            val missedCount = activePatches.size - reusedByIdx.size
-            if (missedCount == 0 || (preserveSingleFlicker && activePatches.size >= 3 && missedCount == 1)) {
-                return null
-            }
-            val surviving = currBlocks.indices.mapNotNull { reusedByIdx[it] }
-            return InPlaceTranslationOutcome(patches = surviving, summaryRecord = null)
+        if (uncachedItems.isEmpty()) {
+            val merged = currBlocks.indices.mapNotNull { idx -> reusedByIdx[idx] ?: cachedByIdx[idx] }
+            return InPlaceTranslationOutcome(patches = merged, summaryRecord = null)
         }
 
         onBeforeTranslate()
         val translatedOutcome = translateInPlaceBlocks(
-            blocks = changedItems.map { it.second },
+            blocks = uncachedItems.map { it.second },
             settings = settings
         )
+        val detectedBadge = translatedOutcome.summaryRecord?.detectedLang ?: settings.sourceLanguage.badge
 
         val translatedByIdx = HashMap<Int, InPlaceTextPatch>()
         val consumedNew = BooleanArray(translatedOutcome.patches.size)
-        for ((origIdx, block) in changedItems) {
+        for ((origIdx, block) in uncachedItems) {
             for (nIdx in translatedOutcome.patches.indices) {
                 if (consumedNew[nIdx]) continue
                 val np = translatedOutcome.patches[nIdx]
                 if (np.screenRect == block.screenRect && np.originalText == block.text) {
                     consumedNew[nIdx] = true
                     translatedByIdx[origIdx] = np
+                    putSessionTranslation(np.originalText, np.translatedText, detectedBadge, settings)
                     break
                 }
             }
         }
 
         val mergedPatches = currBlocks.indices.mapNotNull { idx ->
-            reusedByIdx[idx] ?: translatedByIdx[idx]
+            reusedByIdx[idx] ?: cachedByIdx[idx] ?: translatedByIdx[idx]
         }
         return InPlaceTranslationOutcome(patches = mergedPatches, summaryRecord = null)
+    }
+
+    suspend fun translateNewVisibleBlocksAndMerge(
+        newVisibleBlocks: List<RecognizedBlock>,
+        activePatches: List<InPlaceTextPatch>,
+        settings: HudSettings,
+        onBeforeTranslate: () -> Unit = {}
+    ): InPlaceTranslationOutcome? {
+        if (newVisibleBlocks.isEmpty()) return null
+
+        val cachedPatches = HashMap<Int, InPlaceTextPatch>()
+        val uncachedItems = ArrayList<Pair<Int, RecognizedBlock>>()
+
+        newVisibleBlocks.forEachIndexed { idx, block ->
+            val cached = lookupSessionTranslation(block.text, settings)
+            if (cached != null) {
+                cachedPatches[idx] = InPlaceTextPatch(
+                    screenRect = block.screenRect,
+                    backgroundColor = block.sampledBgColor,
+                    textColor = block.contrastTextColor,
+                    originalText = block.text,
+                    translatedText = cached.translatedText
+                )
+            } else {
+                uncachedItems.add(idx to block)
+            }
+        }
+
+        val translatedByIdx = HashMap<Int, InPlaceTextPatch>()
+        if (uncachedItems.isNotEmpty()) {
+            onBeforeTranslate()
+            val translatedOutcome = translateInPlaceBlocks(
+                blocks = uncachedItems.map { it.second },
+                settings = settings
+            )
+            val detectedBadge = translatedOutcome.summaryRecord?.detectedLang ?: settings.sourceLanguage.badge
+            val consumed = BooleanArray(translatedOutcome.patches.size)
+            for ((origIdx, block) in uncachedItems) {
+                for (nIdx in translatedOutcome.patches.indices) {
+                    if (consumed[nIdx]) continue
+                    val np = translatedOutcome.patches[nIdx]
+                    if (np.screenRect == block.screenRect && np.originalText == block.text) {
+                        consumed[nIdx] = true
+                        translatedByIdx[origIdx] = np
+                        putSessionTranslation(np.originalText, np.translatedText, detectedBadge, settings)
+                        break
+                    }
+                }
+            }
+        }
+
+        val appended = newVisibleBlocks.indices.mapNotNull { idx ->
+            cachedPatches[idx] ?: translatedByIdx[idx]
+        }
+        if (appended.isEmpty()) return null
+
+        return InPlaceTranslationOutcome(
+            patches = activePatches + appended,
+            summaryRecord = null
+        )
     }
 
     private suspend fun translateImageWithOpenAi(
@@ -1237,5 +1517,6 @@ class TranslationEngineManager {
         runCatching { chineseRecognizer.close() }
         runCatching { languageIdentifier.close() }
         clearTranslatorCache()
+        clearSessionTranslationCache()
     }
 }

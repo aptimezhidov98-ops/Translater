@@ -47,4 +47,24 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun blockTextEquivalent_toleratesLongTooltipOcrJitterAndSpaceSplits() {
+        assertTrue(
+            engine.isBlockTextEquivalent(
+                "Arcane Pulse Damage +20.707",
+                "Arcane PuIse Dam age +20.707"
+            )
+        )
+    }
+
+    @Test
+    fun blockTextEquivalent_detectsDifferentSkillWordWithSameDigits() {
+        assertFalse(
+            engine.isBlockTextEquivalent(
+                "Arcane Pulse Damage +20.707",
+                "Arcane Blast Damage +20.707"
+            )
+        )
+    }
 }

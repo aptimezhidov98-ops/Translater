@@ -214,6 +214,7 @@ class ScreenTranslatorService : Service() {
                     activePatches = emptyList()
                     activePatchRects = emptyList()
                     inPlaceOverlayView?.clearPatches()
+                    engineManager.clearSessionTranslationCache()
                     orientationChangedResetPending = true
                     forceRescanRequested = true
                 }
@@ -234,6 +235,7 @@ class ScreenTranslatorService : Service() {
                     activePatches = emptyList()
                     activePatchRects = emptyList()
                     inPlaceOverlayView?.clearPatches()
+                    engineManager.clearSessionTranslationCache()
                 } else {
                     forceRescanRequested = true
                 }
@@ -483,13 +485,12 @@ class ScreenTranslatorService : Service() {
             var consecutiveErrors = 0
 
             while (isActive) {
-                val interval = currentSettings.scanIntervalMs.coerceIn(500L, 3000L)
                 if (isPaused) {
                     lastVisualSig = null
                     lastSeenRawText = ""
                     lastBlockStamps = emptyList()
                     pendingTapRescanAtMs = 0L
-                    delay(300L)
+                    delay(250L)
                     continue
                 }
 
@@ -551,18 +552,18 @@ class ScreenTranslatorService : Service() {
                     }
                 }
 
-                waitForNextScanOrTrigger(interval)
+                waitForNextImmediatePoll()
             }
         }
     }
 
-    private suspend fun waitForNextScanOrTrigger(intervalMs: Long) {
-        var remaining = intervalMs
+    private suspend fun waitForNextImmediatePoll() {
+        var remaining = 140L
         while (remaining > 0L && serviceScope.isActive && !isPaused) {
             if (forceRescanRequested) return
             val tapAt = pendingTapRescanAtMs
             if (tapAt in 1..SystemClock.uptimeMillis()) return
-            val step = minOf(remaining, 80L)
+            val step = minOf(remaining, 45L)
             delay(step)
             remaining -= step
         }
@@ -613,8 +614,8 @@ class ScreenTranslatorService : Service() {
                 return CycleResult()
             }
 
-            // Short settle delay so UI transition/typewriter completes
-            delay(110L)
+            // Short settle delay so UI transition completes quickly
+            delay(55L)
             val settledBitmap = captureLatestBitmap()
             if (settledBitmap != null) {
                 val settledCrop = withContext(Dispatchers.Default) {
@@ -707,6 +708,8 @@ class ScreenTranslatorService : Service() {
         var visualChanged = false
 
         try {
+            var cleanBitmap: Bitmap? = null
+
             if (!manualForce && !probeTrigger) {
                 probeBitmap = captureLatestBitmap() ?: return CycleResult()
                 if (isOrientationMismatched(probeBitmap)) {
@@ -733,12 +736,10 @@ class ScreenTranslatorService : Service() {
                 probeSig = withContext(Dispatchers.Default) {
                     engineManager.computeLuminanceSignature(probeCrop.bitmap)
                 }
-                probeCrop.bitmap.recycle()
-                probeCrop = null
 
                 val hasActive = activePatchRects.isNotEmpty()
-                val minDelta = if (hasActive) 5.5f else 1.6f
-                val minFraction = if (hasActive) 0.06f else 0.008f
+                val minDelta = if (hasActive) 3.2f else 1.5f
+                val minFraction = if (hasActive) 0.025f else 0.008f
                 visualChanged = engineManager.isVisuallyDifferent(
                     lastVisualSig,
                     probeSig,
@@ -748,24 +749,81 @@ class ScreenTranslatorService : Service() {
                 if (!visualChanged) {
                     return CycleResult()
                 }
+
+                if (hasActive) {
+                    // Inspect visible regions outside existing patches WITHOUT hiding the overlay first
+                    val majorSceneJump = engineManager.isVisuallyDifferent(
+                        lastVisualSig,
+                        probeSig,
+                        minMeanDelta = 18f,
+                        minChangedFraction = 0.38f
+                    )
+                    if (!majorSceneJump) {
+                        val visibleBlocks = engineManager.recognizeTextBlocks(
+                            bitmap = probeCrop.bitmap,
+                            script = settingsSnapshot.sourceLanguage.script,
+                            cropTopPx = probeCrop.cropTopPx,
+                            fullBitmapWidth = probeCrop.fullBitmapWidth,
+                            fullBitmapHeight = probeCrop.fullBitmapHeight,
+                            screenWidth = screenWidth,
+                            screenHeight = screenHeight,
+                            targetLanguage = settingsSnapshot.targetLanguage
+                        )
+                        val newVisibleBlocks = visibleBlocks.filter { nb ->
+                            activePatchRects.none { pr ->
+                                engineManager.rectsOverlapSubstantially(pr, nb.screenRect)
+                            }
+                        }
+                        if (newVisibleBlocks.isEmpty()) {
+                            return CycleResult(newVisualSig = probeSig)
+                        }
+                        val partialOutcome = engineManager.translateNewVisibleBlocksAndMerge(
+                            newVisibleBlocks = newVisibleBlocks,
+                            activePatches = activePatches,
+                            settings = settingsSnapshot,
+                            onBeforeTranslate = {
+                                updateRunningState(isTranslating = true)
+                                updateOverlayDot(isTranslating = true)
+                            }
+                        ) ?: return CycleResult(newVisualSig = probeSig)
+
+                        activePatches = partialOutcome.patches
+                        activePatchRects = partialOutcome.patches.map { it.screenRect }
+                        inPlaceOverlayView?.setPatches(partialOutcome.patches)
+
+                        val updatedSig = withContext(Dispatchers.Default) {
+                            engineManager.computeSignatureFromZoneCrop(
+                                crop = probeCrop,
+                                overlayRectsInScreen = activePatchRects,
+                                screenWidth = screenWidth,
+                                screenHeight = screenHeight
+                            )
+                        }
+                        return CycleResult(newVisualSig = updatedSig)
+                    }
+                }
+
+                probeCrop.bitmap.recycle()
+                probeCrop = null
             }
 
-            // Ultra-brief hide window (~45ms) only when screen actually jumped or user stopped tapping
-            var cleanBitmap: Bitmap? = null
-            try {
-                inPlaceOverlayView?.visibility = View.INVISIBLE
-                delay(28L)
-                synchronized(readerLock) {
-                    runCatching { imageReader?.acquireLatestImage()?.close() }
-                }
-                delay(18L)
+            if (activePatches.isEmpty()) {
                 cleanBitmap = captureLatestBitmap()
-                if (cleanBitmap == null) {
-                    delay(20L)
+            } else {
+                try {
+                    synchronized(readerLock) {
+                        runCatching { imageReader?.acquireLatestImage()?.close() }
+                    }
+                    inPlaceOverlayView?.visibility = View.INVISIBLE
+                    delay(28L)
                     cleanBitmap = captureLatestBitmap()
+                    if (cleanBitmap == null) {
+                        delay(18L)
+                        cleanBitmap = captureLatestBitmap()
+                    }
+                } finally {
+                    inPlaceOverlayView?.visibility = View.VISIBLE
                 }
-            } finally {
-                inPlaceOverlayView?.visibility = View.VISIBLE
             }
 
             if (!serviceScope.isActive || isPaused || mediaProjection == null) {
@@ -1205,6 +1263,7 @@ class ScreenTranslatorService : Service() {
                     activePatches = emptyList()
                     activePatchRects = emptyList()
                     inPlaceOverlayView?.clearPatches()
+                    engineManager.clearSessionTranslationCache()
                 } else {
                     forceRescanRequested = true
                 }
@@ -1269,7 +1328,7 @@ class ScreenTranslatorService : Service() {
             when (event.actionMasked) {
                 MotionEvent.ACTION_OUTSIDE -> {
                     if (!isPaused) {
-                        pendingTapRescanAtMs = SystemClock.uptimeMillis() + 360L
+                        pendingTapRescanAtMs = SystemClock.uptimeMillis() + 320L
                     }
                     false
                 }
@@ -1507,6 +1566,7 @@ class ScreenTranslatorService : Service() {
         mediaProjection?.unregisterCallback(projectionCallback)
         mediaProjection?.stop()
         mediaProjection = null
+        engineManager.clearSessionTranslationCache()
     }
 
     private fun cleanupResources() {
