@@ -237,7 +237,53 @@ class TranslationEngineManager {
         return luma
     }
 
-    fun isVisuallyDifferent(sigA: ByteArray?, sigB: ByteArray?, minMeanDelta: Float = 1.6f): Boolean {
+    fun computeSignatureFromZoneCrop(
+        crop: ZoneCropResult,
+        overlayRectsInScreen: List<Rect>,
+        screenWidth: Int,
+        screenHeight: Int
+    ): ByteArray {
+        if (overlayRectsInScreen.isEmpty() || screenWidth <= 0 || screenHeight <= 0) {
+            return computeLuminanceSignature(crop.bitmap)
+        }
+        val targetBitmap = if (crop.bitmap.isMutable) {
+            crop.bitmap
+        } else {
+            crop.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        val scaleX = crop.fullBitmapWidth.toFloat() / screenWidth.toFloat()
+        val scaleY = crop.fullBitmapHeight.toFloat() / screenHeight.toFloat()
+        val bw = targetBitmap.width.toFloat()
+        val bh = targetBitmap.height.toFloat()
+        val canvas = Canvas(targetBitmap)
+        val paint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        overlayRectsInScreen.forEach { rect ->
+            val left = (rect.left * scaleX - 4f).coerceIn(0f, bw)
+            val top = (rect.top * scaleY - 4f - crop.cropTopPx).coerceIn(0f, bh)
+            val right = (rect.right * scaleX + 4f).coerceIn(0f, bw)
+            val bottom = (rect.bottom * scaleY + 4f - crop.cropTopPx).coerceIn(0f, bh)
+            if (right > left && bottom > top) {
+                canvas.drawRect(left, top, right, bottom, paint)
+            }
+        }
+        return try {
+            computeLuminanceSignature(targetBitmap)
+        } finally {
+            if (targetBitmap !== crop.bitmap && !targetBitmap.isRecycled) {
+                targetBitmap.recycle()
+            }
+        }
+    }
+
+    fun isVisuallyDifferent(
+        sigA: ByteArray?,
+        sigB: ByteArray?,
+        minMeanDelta: Float = 1.6f,
+        minChangedFraction: Float = 0.008f
+    ): Boolean {
         if (sigA == null || sigB == null || sigA.size != sigB.size) return true
         var sum = 0L
         var changedCells = 0
@@ -247,7 +293,8 @@ class TranslationEngineManager {
             if (diff > 11) changedCells++
         }
         val meanDelta = sum.toFloat() / sigA.size.toFloat()
-        return meanDelta >= minMeanDelta || changedCells >= max(10, (sigA.size * 0.008f).roundToInt())
+        val thresholdCells = max(10, (sigA.size * minChangedFraction).roundToInt())
+        return meanDelta >= minMeanDelta || changedCells >= thresholdCells
     }
 
     fun hasInPlaceBlocksChanged(
@@ -280,10 +327,67 @@ class TranslationEngineManager {
         blocks.map { BlockStamp(Rect(it.screenRect), normalizeForComparison(it.text)) }
 
     private fun rectsAreClose(a: Rect, b: Rect): Boolean {
-        return abs(a.centerX() - b.centerX()) <= 28 &&
-            abs(a.centerY() - b.centerY()) <= 28 &&
-            abs(a.width() - b.width()) <= 40 &&
-            abs(a.height() - b.height()) <= 32
+        return abs(a.centerX() - b.centerX()) <= 34 &&
+            abs(a.centerY() - b.centerY()) <= 34 &&
+            abs(a.width() - b.width()) <= 48 &&
+            abs(a.height() - b.height()) <= 36
+    }
+
+    fun isBlockTextEquivalent(prevRaw: String, currRaw: String): Boolean {
+        val normA = normalizeForComparison(prevRaw)
+        val normB = normalizeForComparison(currRaw)
+        if (normA.isBlank() || normB.isBlank()) return normA == normB
+        if (normA == normB) return true
+
+        val digitsA = extractDigitsSignature(prevRaw)
+        val digitsB = extractDigitsSignature(currRaw)
+        if (digitsA != digitsB) return false
+
+        if (normA.length >= 6 && normB.length >= 6 && editDistanceAtMostOne(normA, normB)) {
+            return true
+        }
+        val tokensA = normA.split(" ").filter { it.length >= 2 }.toSet()
+        val tokensB = normB.split(" ").filter { it.length >= 2 }.toSet()
+        if (tokensA.isNotEmpty() && tokensB.isNotEmpty()) {
+            val jaccard = tokensA.intersect(tokensB).size.toFloat() / tokensA.union(tokensB).size.toFloat()
+            if (jaccard >= 0.88f) return true
+        }
+        return false
+    }
+
+    private fun extractDigitsSignature(raw: String): String {
+        val sb = StringBuilder()
+        for (ch in raw) {
+            if (ch.isDigit()) sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun editDistanceAtMostOne(a: String, b: String): Boolean {
+        val lenDiff = abs(a.length - b.length)
+        if (lenDiff > 1) return false
+        var i = 0
+        var j = 0
+        var diffs = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) {
+                i++
+                j++
+            } else {
+                diffs++
+                if (diffs > 1) return false
+                when {
+                    a.length > b.length -> i++
+                    b.length > a.length -> j++
+                    else -> {
+                        i++
+                        j++
+                    }
+                }
+            }
+        }
+        if (i < a.length || j < b.length) diffs++
+        return diffs <= 1
     }
 
     fun isTextSignificantlyDifferent(prev: String, curr: String): Boolean {
@@ -292,6 +396,7 @@ class TranslationEngineManager {
         if (normCurr.isBlank()) return false
         if (normPrev.isBlank()) return true
         if (normPrev == normCurr) return false
+        if (isBlockTextEquivalent(prev, curr)) return false
 
         val tokensPrev = normPrev.split(" ").filter { it.length >= 2 }.toSet()
         val tokensCurr = normCurr.split(" ").filter { it.length >= 2 }.toSet()
@@ -600,6 +705,80 @@ class TranslationEngineManager {
         return InPlaceTranslationOutcome(patches = patches, summaryRecord = summary)
     }
 
+    suspend fun translateIncrementalInPlaceBlocks(
+        currBlocks: List<RecognizedBlock>,
+        activePatches: List<InPlaceTextPatch>,
+        settings: HudSettings,
+        forceAll: Boolean,
+        preserveSingleFlicker: Boolean,
+        onBeforeTranslate: () -> Unit = {}
+    ): InPlaceTranslationOutcome? {
+        if (currBlocks.isEmpty()) return InPlaceTranslationOutcome(emptyList(), null)
+
+        if (forceAll || activePatches.isEmpty()) {
+            onBeforeTranslate()
+            return translateInPlaceBlocks(blocks = currBlocks, settings = settings)
+        }
+
+        val usedPrev = BooleanArray(activePatches.size)
+        val reusedByIdx = HashMap<Int, InPlaceTextPatch>()
+        val changedItems = ArrayList<Pair<Int, RecognizedBlock>>()
+
+        currBlocks.forEachIndexed { idx, block ->
+            var matchIdx = -1
+            for (pIdx in activePatches.indices) {
+                if (usedPrev[pIdx]) continue
+                val prev = activePatches[pIdx]
+                if (rectsAreClose(prev.screenRect, block.screenRect) &&
+                    isBlockTextEquivalent(prev.originalText, block.text)
+                ) {
+                    matchIdx = pIdx
+                    break
+                }
+            }
+            if (matchIdx >= 0) {
+                usedPrev[matchIdx] = true
+                reusedByIdx[idx] = activePatches[matchIdx].copy(screenRect = block.screenRect)
+            } else {
+                changedItems.add(idx to block)
+            }
+        }
+
+        if (changedItems.isEmpty()) {
+            val missedCount = activePatches.size - reusedByIdx.size
+            if (missedCount == 0 || (preserveSingleFlicker && activePatches.size >= 3 && missedCount == 1)) {
+                return null
+            }
+            val surviving = currBlocks.indices.mapNotNull { reusedByIdx[it] }
+            return InPlaceTranslationOutcome(patches = surviving, summaryRecord = null)
+        }
+
+        onBeforeTranslate()
+        val translatedOutcome = translateInPlaceBlocks(
+            blocks = changedItems.map { it.second },
+            settings = settings
+        )
+
+        val translatedByIdx = HashMap<Int, InPlaceTextPatch>()
+        val consumedNew = BooleanArray(translatedOutcome.patches.size)
+        for ((origIdx, block) in changedItems) {
+            for (nIdx in translatedOutcome.patches.indices) {
+                if (consumedNew[nIdx]) continue
+                val np = translatedOutcome.patches[nIdx]
+                if (np.screenRect == block.screenRect && np.originalText == block.text) {
+                    consumedNew[nIdx] = true
+                    translatedByIdx[origIdx] = np
+                    break
+                }
+            }
+        }
+
+        val mergedPatches = currBlocks.indices.mapNotNull { idx ->
+            reusedByIdx[idx] ?: translatedByIdx[idx]
+        }
+        return InPlaceTranslationOutcome(patches = mergedPatches, summaryRecord = null)
+    }
+
     private suspend fun translateImageWithOpenAi(
         bitmap: Bitmap,
         settings: HudSettings,
@@ -642,7 +821,7 @@ class TranslationEngineManager {
 
         val payload = JSONObject().apply {
             put("model", modelName)
-            put("temperature", 0.2)
+            put("temperature", 0.0)
             put("response_format", JSONObject().put("type", "json_object"))
             put(
                 "messages",
@@ -724,7 +903,7 @@ class TranslationEngineManager {
 
         val payload = JSONObject().apply {
             put("model", modelName)
-            put("temperature", 0.2)
+            put("temperature", 0.0)
             put(
                 "messages",
                 JSONArray().apply {
@@ -795,7 +974,7 @@ class TranslationEngineManager {
 
         val payload = JSONObject().apply {
             put("model", modelName)
-            put("temperature", 0.15)
+            put("temperature", 0.0)
             if (settings.provider == TranslationProvider.OPENAI || settings.provider == TranslationProvider.GROQ) {
                 put("response_format", JSONObject().put("type", "json_object"))
             }

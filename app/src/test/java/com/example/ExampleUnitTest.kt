@@ -27,4 +27,24 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun blockTextEquivalent_toleratesSingleCharOcrJitterWhenDigitsMatch() {
+        assertTrue(
+            engine.isBlockTextEquivalent(
+                "Arcane Pulse Damage +20.707",
+                "Arcane PuIse Damage +20.707"
+            )
+        )
+    }
+
+    @Test
+    fun blockTextEquivalent_detectsNumericStatChange() {
+        assertFalse(
+            engine.isBlockTextEquivalent(
+                "Arcane Pulse Damage +20.707",
+                "Arcane Pulse Damage +35.120"
+            )
+        )
+    }
 }
