@@ -170,26 +170,6 @@ class TranslationEngineManager {
         val bw = fullScreenBitmap.width
         val bh = fullScreenBitmap.height
 
-        val maskedFull = fullScreenBitmap.copy(Bitmap.Config.ARGB_8888, true)
-        if (overlayRectsInScreen.isNotEmpty() && screenWidth > 0 && screenHeight > 0) {
-            val scaleX = bw.toFloat() / screenWidth.toFloat()
-            val scaleY = bh.toFloat() / screenHeight.toFloat()
-            val canvas = Canvas(maskedFull)
-            val paint = Paint().apply {
-                color = Color.BLACK
-                style = Paint.Style.FILL
-            }
-            overlayRectsInScreen.forEach { rect ->
-                val left = (rect.left * scaleX - 4f).coerceIn(0f, bw.toFloat())
-                val top = (rect.top * scaleY - 4f).coerceIn(0f, bh.toFloat())
-                val right = (rect.right * scaleX + 4f).coerceIn(0f, bw.toFloat())
-                val bottom = (rect.bottom * scaleY + 4f).coerceIn(0f, bh.toFloat())
-                if (right > left && bottom > top) {
-                    canvas.drawRect(left, top, right, bottom, paint)
-                }
-            }
-        }
-
         val (cropTopFrac, cropHeightFrac) = when (zone) {
             CaptureZone.FULL_SCREEN -> 0.03f to 0.94f
             CaptureZone.BOTTOM_DIALOGUE -> 0.56f to 0.42f
@@ -197,14 +177,41 @@ class TranslationEngineManager {
             CaptureZone.TOP_BAR -> 0.03f to 0.33f
         }
 
-        val y = (bh * cropTopFrac).toInt().coerceIn(0, bh - 1)
-        val h = (bh * cropHeightFrac).toInt().coerceIn(1, bh - y)
-        val cropped = Bitmap.createBitmap(maskedFull, 0, y, bw, h)
-        if (cropped !== maskedFull) {
-            maskedFull.recycle()
+        val y = (bh * cropTopFrac).toInt().coerceIn(0, (bh - 1).coerceAtLeast(0))
+        val h = (bh * cropHeightFrac).toInt().coerceIn(1, (bh - y).coerceAtLeast(1))
+
+        val baseCropped = Bitmap.createBitmap(fullScreenBitmap, 0, y, bw, h)
+        val resultBitmap = if (overlayRectsInScreen.isNotEmpty() && screenWidth > 0 && screenHeight > 0) {
+            val scaleX = bw.toFloat() / screenWidth.toFloat()
+            val scaleY = bh.toFloat() / screenHeight.toFloat()
+            val mutableCrop = if (baseCropped.isMutable) {
+                baseCropped
+            } else {
+                baseCropped.copy(Bitmap.Config.ARGB_8888, true).also {
+                    if (it !== baseCropped) baseCropped.recycle()
+                }
+            }
+            val canvas = Canvas(mutableCrop)
+            val paint = Paint().apply {
+                color = Color.BLACK
+                style = Paint.Style.FILL
+            }
+            overlayRectsInScreen.forEach { rect ->
+                val left = (rect.left * scaleX - 4f).coerceIn(0f, bw.toFloat())
+                val top = (rect.top * scaleY - 4f - y).coerceIn(0f, h.toFloat())
+                val right = (rect.right * scaleX + 4f).coerceIn(0f, bw.toFloat())
+                val bottom = (rect.bottom * scaleY + 4f - y).coerceIn(0f, h.toFloat())
+                if (right > left && bottom > top) {
+                    canvas.drawRect(left, top, right, bottom, paint)
+                }
+            }
+            mutableCrop
+        } else {
+            baseCropped
         }
+
         return ZoneCropResult(
-            bitmap = cropped,
+            bitmap = resultBitmap,
             cropTopPx = y,
             fullBitmapWidth = bw,
             fullBitmapHeight = bh
@@ -212,8 +219,8 @@ class TranslationEngineManager {
     }
 
     fun computeLuminanceSignature(bitmap: Bitmap): ByteArray {
-        val gridW = 48
-        val gridH = 32
+        val gridW = 64
+        val gridH = 48
         val scaled = Bitmap.createScaledBitmap(bitmap, gridW, gridH, false)
         val pixels = IntArray(gridW * gridH)
         scaled.getPixels(pixels, 0, gridW, 0, 0, gridW, gridH)
@@ -230,17 +237,17 @@ class TranslationEngineManager {
         return luma
     }
 
-    fun isVisuallyDifferent(sigA: ByteArray?, sigB: ByteArray?, minMeanDelta: Float = 2.0f): Boolean {
+    fun isVisuallyDifferent(sigA: ByteArray?, sigB: ByteArray?, minMeanDelta: Float = 1.6f): Boolean {
         if (sigA == null || sigB == null || sigA.size != sigB.size) return true
         var sum = 0L
         var changedCells = 0
         for (i in sigA.indices) {
             val diff = abs((sigA[i].toInt() and 0xFF) - (sigB[i].toInt() and 0xFF))
             sum += diff
-            if (diff > 14) changedCells++
+            if (diff > 11) changedCells++
         }
         val meanDelta = sum.toFloat() / sigA.size.toFloat()
-        return meanDelta >= minMeanDelta || changedCells >= max(14, (sigA.size * 0.012f).roundToInt())
+        return meanDelta >= minMeanDelta || changedCells >= max(10, (sigA.size * 0.008f).roundToInt())
     }
 
     fun hasInPlaceBlocksChanged(
@@ -363,89 +370,40 @@ class TranslationEngineManager {
         val scaleX = if (fullBitmapWidth > 0) screenWidth.toFloat() / fullBitmapWidth.toFloat() else 1f
         val scaleY = if (fullBitmapHeight > 0) screenHeight.toFloat() / fullBitmapHeight.toFloat() else 1f
 
-        return visionText.textBlocks.mapNotNull { block ->
-            val raw = block.text.trim()
-            val baseBox = block.boundingBox ?: return@mapNotNull null
-            if (raw.length < 2 || !hasMeaningfulWord(raw)) return@mapNotNull null
-            if (targetLanguage != null && isAlreadyTargetScript(raw, targetLanguage)) return@mapNotNull null
+        return withContext(Dispatchers.Default) {
+            visionText.textBlocks.mapNotNull { block ->
+                val raw = block.text.trim()
+                val baseBox = block.boundingBox ?: return@mapNotNull null
+                if (raw.length < 2 || !hasMeaningfulWord(raw)) return@mapNotNull null
+                if (targetLanguage != null && isAlreadyTargetScript(raw, targetLanguage)) return@mapNotNull null
 
-            val box = Rect(baseBox)
-            for (line in block.lines) {
-                line.boundingBox?.let { box.union(it) }
-                for (element in line.elements) {
-                    element.boundingBox?.let { box.union(it) }
+                val box = Rect(baseBox)
+                for (line in block.lines) {
+                    line.boundingBox?.let { box.union(it) }
+                    for (element in line.elements) {
+                        element.boundingBox?.let { box.union(it) }
+                    }
                 }
+
+                val padX = max(18, (box.height() * 0.55f).roundToInt()).coerceAtMost(48)
+                val padY = max(9, (box.height() * 0.26f).roundToInt()).coerceAtMost(26)
+                val screenRect = Rect(
+                    ((box.left - padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
+                    ((box.top + cropTopPx - padY) * scaleY).roundToInt().coerceIn(0, screenHeight),
+                    ((box.right + padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
+                    ((box.bottom + cropTopPx + padY) * scaleY).roundToInt().coerceIn(0, screenHeight)
+                )
+                if (screenRect.width() < 8 || screenRect.height() < 8) return@mapNotNull null
+
+                RecognizedBlock(
+                    text = raw,
+                    zoneRect = box,
+                    screenRect = screenRect,
+                    sampledBgColor = Color.BLACK,
+                    contrastTextColor = Color.WHITE
+                )
             }
-
-            val padX = max(14, (box.height() * 0.42f).roundToInt()).coerceAtMost(38)
-            val padY = max(7, (box.height() * 0.22f).roundToInt()).coerceAtMost(22)
-            val screenRect = Rect(
-                ((box.left - padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
-                ((box.top + cropTopPx - padY) * scaleY).roundToInt().coerceIn(0, screenHeight),
-                ((box.right + padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
-                ((box.bottom + cropTopPx + padY) * scaleY).roundToInt().coerceIn(0, screenHeight)
-            )
-            if (screenRect.width() < 8 || screenRect.height() < 8) return@mapNotNull null
-
-            val bgColor = sampleSurroundingColor(bitmap, box)
-            val textColor = pickContrastColor(bgColor)
-            RecognizedBlock(
-                text = raw,
-                zoneRect = box,
-                screenRect = screenRect,
-                sampledBgColor = bgColor,
-                contrastTextColor = textColor
-            )
         }
-    }
-
-    private fun sampleSurroundingColor(bitmap: Bitmap, box: Rect): Int {
-        val w = bitmap.width
-        val h = bitmap.height
-        val marginX = 5
-        val marginY = 4
-
-        val topY = (box.top - marginY).coerceIn(0, h - 1)
-        val bottomY = (box.bottom + marginY).coerceIn(0, h - 1)
-        val leftX = (box.left - marginX).coerceIn(0, w - 1)
-        val rightX = (box.right + marginX).coerceIn(0, w - 1)
-
-        val rSamples = ArrayList<Int>(24)
-        val gSamples = ArrayList<Int>(24)
-        val bSamples = ArrayList<Int>(24)
-
-        fun addSample(x: Int, y: Int) {
-            val c = bitmap.getPixel(x.coerceIn(0, w - 1), y.coerceIn(0, h - 1))
-            rSamples.add(Color.red(c))
-            gSamples.add(Color.green(c))
-            bSamples.add(Color.blue(c))
-        }
-
-        val hSteps = 6
-        for (i in 0..hSteps) {
-            val x = box.left + ((box.width() * i) / hSteps)
-            addSample(x, topY)
-            addSample(x, bottomY)
-        }
-        val vSteps = 4
-        for (i in 0..vSteps) {
-            val y = box.top + ((box.height() * i) / vSteps)
-            addSample(leftX, y)
-            addSample(rightX, y)
-        }
-
-        rSamples.sort()
-        gSamples.sort()
-        bSamples.sort()
-        val mid = rSamples.size / 2
-        return Color.argb(255, rSamples[mid], gSamples[mid], bSamples[mid])
-    }
-
-    private fun pickContrastColor(bgColor: Int): Int {
-        val luminance = (0.299 * Color.red(bgColor) +
-            0.587 * Color.green(bgColor) +
-            0.114 * Color.blue(bgColor)) / 255.0
-        return if (luminance > 0.56) Color.parseColor("#0F172A") else Color.WHITE
     }
 
     suspend fun testProviderConnection(settings: HudSettings): String {
@@ -1062,6 +1020,26 @@ class TranslationEngineManager {
         modelManager.deleteDownloadedModel(model).awaitResult()
     }
 
+    suspend fun ensureDefaultRussianAndEnglishModels(onUpdated: suspend (Set<String>) -> Unit = {}) {
+        val current = runCatching { getDownloadedMlKitLanguageCodes() }.getOrDefault(emptySet())
+        onUpdated(current)
+        if (!current.contains(TranslateLanguage.RUSSIAN)) {
+            runCatching { downloadOfflineLanguageModel(TranslateLanguage.RUSSIAN) }
+                .onFailure { Log.w(TAG, "Auto-prepare Russian model deferred", it) }
+            runCatching { getDownloadedMlKitLanguageCodes() }.onSuccess { onUpdated(it) }
+        }
+        if (!current.contains(TranslateLanguage.ENGLISH)) {
+            runCatching { downloadOfflineLanguageModel(TranslateLanguage.ENGLISH) }
+                .onFailure { Log.w(TAG, "Auto-prepare English model deferred", it) }
+            runCatching { getDownloadedMlKitLanguageCodes() }.onSuccess { onUpdated(it) }
+        }
+    }
+
+    fun clearTranslatorCache() {
+        translatorCache.values.forEach { runCatching { it.close() } }
+        translatorCache.clear()
+    }
+
     private fun downscaleForInference(bitmap: Bitmap, maxSide: Int): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
@@ -1079,7 +1057,6 @@ class TranslationEngineManager {
         runCatching { koreanRecognizer.close() }
         runCatching { chineseRecognizer.close() }
         runCatching { languageIdentifier.close() }
-        translatorCache.values.forEach { runCatching { it.close() } }
-        translatorCache.clear()
+        clearTranslatorCache()
     }
 }

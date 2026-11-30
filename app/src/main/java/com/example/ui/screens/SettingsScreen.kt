@@ -95,6 +95,7 @@ fun SettingsScreen(
     onTestConnection: () -> Unit,
     onScanIntervalChange: (Long) -> Unit,
     onHudOpacityChange: (Float) -> Unit,
+    onInPlaceBgOpacityChange: (Float) -> Unit,
     onHudFontSizeChange: (Float) -> Unit,
     onShowOriginalChange: (Boolean) -> Unit,
     onGhostModeChange: (Boolean) -> Unit,
@@ -205,6 +206,18 @@ fun SettingsScreen(
                             onValueChange = onHudOpacityChange,
                             valueRange = 0.70f..1.0f,
                             modifier = Modifier.testTag("hud_opacity_slider")
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Непрозрачность чёрного фона (поверх текста): ${(settings.inPlaceBgOpacity * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Slider(
+                            value = settings.inPlaceBgOpacity.coerceIn(0.40f, 1.0f),
+                            onValueChange = onInPlaceBgOpacityChange,
+                            valueRange = 0.40f..1.0f,
+                            modifier = Modifier.testTag("in_place_opacity_slider")
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
@@ -339,13 +352,23 @@ fun SettingsScreen(
                                         )
                                     }
                                     isDownloaded -> {
+                                        val isPreinstalled = pack.code == TranslateLanguage.RUSSIAN ||
+                                            pack.code == TranslateLanguage.ENGLISH
+                                        if (isPreinstalled) {
+                                            Text(
+                                                text = "Предустановлен",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.tertiary
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                        }
                                         Icon(
                                             imageVector = Icons.Rounded.CheckCircle,
                                             contentDescription = "Загружено",
                                             tint = MaterialTheme.colorScheme.tertiary,
                                             modifier = Modifier.size(20.dp)
                                         )
-                                        if (pack.code != TranslateLanguage.ENGLISH) {
+                                        if (!isPreinstalled) {
                                             IconButton(
                                                 onClick = { onDeleteModel(pack.code) },
                                                 modifier = Modifier

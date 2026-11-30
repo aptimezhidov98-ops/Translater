@@ -251,6 +251,7 @@ private fun LinguaHudApp(viewModel: MainViewModel = viewModel()) {
                     onTestConnection = viewModel::testProviderConnection,
                     onScanIntervalChange = viewModel::setScanInterval,
                     onHudOpacityChange = viewModel::setHudOpacity,
+                    onInPlaceBgOpacityChange = viewModel::setInPlaceBgOpacity,
                     onHudFontSizeChange = viewModel::setHudFontSize,
                     onShowOriginalChange = viewModel::setShowOriginal,
                     onGhostModeChange = viewModel::setGhostMode,

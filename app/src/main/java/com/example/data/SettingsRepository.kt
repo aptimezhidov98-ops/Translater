@@ -45,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val CUSTOM_ENDPOINT = stringPreferencesKey("custom_endpoint_url")
         val SCAN_INTERVAL = longPreferencesKey("scan_interval_ms")
         val HUD_OPACITY = floatPreferencesKey("hud_opacity")
+        val IN_PLACE_BG_OPACITY = floatPreferencesKey("in_place_bg_opacity")
         val HUD_FONT_SIZE = floatPreferencesKey("hud_font_size_sp")
         val SHOW_ORIGINAL = booleanPreferencesKey("show_original")
         val GHOST_MODE = booleanPreferencesKey("ghost_mode")
@@ -88,6 +89,7 @@ class SettingsRepository(private val context: Context) {
                 ?: TranslationProvider.CUSTOM_OPENAI.defaultEndpoint,
             scanIntervalMs = (prefs[Keys.SCAN_INTERVAL] ?: 800L).coerceIn(500L, 3000L),
             hudOpacity = (prefs[Keys.HUD_OPACITY] ?: 1.0f).coerceIn(0.70f, 1.0f),
+            inPlaceBgOpacity = (prefs[Keys.IN_PLACE_BG_OPACITY] ?: 1.0f).coerceIn(0.40f, 1.0f),
             hudFontSizeSp = prefs[Keys.HUD_FONT_SIZE] ?: 15f,
             showOriginalText = prefs[Keys.SHOW_ORIGINAL] ?: false,
             ghostMode = prefs[Keys.GHOST_MODE] ?: false
@@ -146,6 +148,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateHudOpacity(opacity: Float) {
         context.dataStore.edit { it[Keys.HUD_OPACITY] = opacity.coerceIn(0.70f, 1.0f) }
+    }
+
+    suspend fun updateInPlaceBgOpacity(opacity: Float) {
+        context.dataStore.edit { it[Keys.IN_PLACE_BG_OPACITY] = opacity.coerceIn(0.40f, 1.0f) }
     }
 
     suspend fun updateHudFontSize(fontSizeSp: Float) {

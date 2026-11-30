@@ -20,6 +20,7 @@ import kotlin.math.roundToInt
 class InPlaceOverlayView(context: Context) : View(context) {
 
     private var patches: List<InPlaceTextPatch> = emptyList()
+    private var bgOpacity: Float = 1.0f
     private var baseMaxFontSp: Float = 15f
     private val viewLocation = IntArray(2)
 
@@ -35,7 +36,7 @@ class InPlaceOverlayView(context: Context) : View(context) {
     }
 
     private val tempRectF = RectF()
-    private val cornerRadius = dpToPx(5f)
+    private val cornerRadius = dpToPx(3.5f)
     private val innerPadding = dpToPx(3f)
 
     fun setPatches(newPatches: List<InPlaceTextPatch>) {
@@ -43,8 +44,8 @@ class InPlaceOverlayView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun updateStyle(opacity: Float, fontSizeSp: Float) {
-        // In-place patches stay 100% opaque so original text underneath never shows through
+    fun updateStyle(inPlaceBgOpacity: Float, fontSizeSp: Float) {
+        bgOpacity = inPlaceBgOpacity.coerceIn(0.40f, 1.0f)
         baseMaxFontSp = fontSizeSp
         invalidate()
     }
@@ -64,23 +65,14 @@ class InPlaceOverlayView(context: Context) : View(context) {
         val offsetX = -viewLocation[0].toFloat()
         val offsetY = -viewLocation[1].toFloat()
 
+        val bgAlpha = (bgOpacity.coerceIn(0.40f, 1.0f) * 255f).roundToInt().coerceIn(0, 255)
+        bgPaint.color = Color.argb(bgAlpha, 0, 0, 0)
+        borderPaint.color = Color.argb(38, 255, 255, 255)
+        textPaint.color = Color.WHITE
+
         for (patch in patches) {
             val rect = patch.screenRect
             if (rect.width() <= 4 || rect.height() <= 4) continue
-
-            val r = Color.red(patch.backgroundColor)
-            val g = Color.green(patch.backgroundColor)
-            val b = Color.blue(patch.backgroundColor)
-
-            // 100% opaque solid fill using the sampled surrounding background color
-            bgPaint.color = Color.argb(255, r, g, b)
-
-            val isLightText = Color.luminance(patch.textColor) > 0.5f
-            borderPaint.color = if (isLightText) {
-                Color.argb(42, 255, 255, 255)
-            } else {
-                Color.argb(42, 15, 23, 42)
-            }
 
             tempRectF.set(
                 rect.left.toFloat() + offsetX,
@@ -94,7 +86,6 @@ class InPlaceOverlayView(context: Context) : View(context) {
             val availWidth = max(16, (rect.width() - innerPadding * 2).roundToInt())
             val availHeight = max(14, (rect.height() - innerPadding * 2).roundToInt())
 
-            textPaint.color = patch.textColor
             val fittedLayout = buildFittedLayout(
                 text = patch.translatedText,
                 availWidth = availWidth,

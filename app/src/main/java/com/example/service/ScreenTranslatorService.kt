@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -26,6 +27,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.DisplayMetrics
@@ -58,6 +60,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -106,7 +109,12 @@ class ScreenTranslatorService : Service() {
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Uncaught coroutine error in ScreenTranslatorService", throwable)
+    }
+    private val serviceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + scopeExceptionHandler
+    )
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var settingsRepository: SettingsRepository
@@ -119,7 +127,9 @@ class ScreenTranslatorService : Service() {
 
     private var currentSettings = HudSettings()
     private var isPaused = false
-    private var forceRescanRequested = false
+    @Volatile private var forceRescanRequested = false
+    @Volatile private var pendingTapRescanAtMs = 0L
+    private var lastCleanCheckAtMs = 0L
     private var screenWidth = 1080
     private var screenHeight = 1920
     private var screenDensity = DisplayMetrics.DENSITY_HIGH
@@ -161,6 +171,10 @@ class ScreenTranslatorService : Service() {
         settingsRepository = SettingsRepository(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
+
+        serviceScope.launch {
+            runCatching { engineManager.ensureDefaultRussianAndEnglishModels() }
+        }
 
         settingsJob = serviceScope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
@@ -237,6 +251,13 @@ class ScreenTranslatorService : Service() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            engineManager.clearTranslatorCache()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
@@ -263,7 +284,9 @@ class ScreenTranslatorService : Service() {
     private fun startCaptureSession(resultCode: Int, resultData: Intent) {
         cleanupCaptureOnly()
         val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val projection = projectionManager.getMediaProjection(resultCode, resultData)
+        val projection = runCatching {
+            projectionManager.getMediaProjection(resultCode, resultData)
+        }.getOrNull()
         if (projection == null) {
             LiveTranslatorHub.updateServiceStatus(
                 ServiceStatus.Error("Не удалось инициализировать захват экрана.")
@@ -275,12 +298,23 @@ class ScreenTranslatorService : Service() {
         mediaProjection = projection
         projection.registerCallback(projectionCallback, mainHandler)
 
-        updateScreenDimensions()
-        createVirtualDisplay()
-        switchOverlayMode(currentSettings.overlayDisplayMode)
+        try {
+            updateScreenDimensions()
+            createVirtualDisplay()
+            switchOverlayMode(currentSettings.overlayDisplayMode)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start capture session", t)
+            LiveTranslatorHub.updateServiceStatus(
+                ServiceStatus.Error("Ошибка запуска захвата: ${t.localizedMessage ?: "недостаточно памяти"}")
+            )
+            stopTranslatorAndSelf()
+            return
+        }
 
         isPaused = false
         forceRescanRequested = true
+        pendingTapRescanAtMs = 0L
+        lastCleanCheckAtMs = 0L
         updateRunningState(isTranslating = false)
         startAutoScanLoop()
     }
@@ -309,7 +343,7 @@ class ScreenTranslatorService : Service() {
         }
         screenDensity = resources.displayMetrics.densityDpi
 
-        val maxDim = 2160f
+        val maxDim = 1440f
         val scale = minOf(1f, maxDim / max(screenWidth, screenHeight).toFloat())
         captureWidth = max(240, (screenWidth * scale).roundToInt())
         captureHeight = max(240, (screenHeight * scale).roundToInt())
@@ -318,7 +352,7 @@ class ScreenTranslatorService : Service() {
     @SuppressLint("WrongConstant")
     private fun createVirtualDisplay() {
         val projection = mediaProjection ?: return
-        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
         virtualDisplay = projection.createVirtualDisplay(
             "LinguaHUD_VirtualDisplay",
             captureWidth,
@@ -367,7 +401,8 @@ class ScreenTranslatorService : Service() {
                     lastVisualSig = null
                     lastSeenRawText = ""
                     lastBlockStamps = emptyList()
-                    delay(350L)
+                    pendingTapRescanAtMs = 0L
+                    delay(300L)
                     continue
                 }
 
@@ -375,13 +410,25 @@ class ScreenTranslatorService : Service() {
                 val forced = forceRescanRequested
                 forceRescanRequested = false
 
+                val now = SystemClock.uptimeMillis()
+                val tapDue = pendingTapRescanAtMs in 1..now
+                if (tapDue) {
+                    pendingTapRescanAtMs = 0L
+                }
+
                 if (settingsSnapshot.overlayDisplayMode == OverlayDisplayMode.IN_PLACE_REPLACE) {
+                    val periodicDue = activePatchRects.isNotEmpty() &&
+                        (now - lastCleanCheckAtMs >= max(3400L, interval * 3L))
                     val outcome = runInPlaceCycle(
                         settingsSnapshot = settingsSnapshot,
                         lastVisualSig = lastVisualSig,
                         lastBlockStamps = lastBlockStamps,
-                        forceCapture = forced
+                        manualForce = forced,
+                        probeTrigger = tapDue || periodicDue
                     )
+                    if (outcome.performedCleanCheck) {
+                        lastCleanCheckAtMs = SystemClock.uptimeMillis()
+                    }
                     if (outcome.error != null) {
                         consecutiveErrors++
                         updateRunningState(isTranslating = false, customMsg = outcome.error)
@@ -398,7 +445,8 @@ class ScreenTranslatorService : Service() {
                         settingsSnapshot = settingsSnapshot,
                         lastVisualSig = lastVisualSig,
                         lastSeenRawText = lastSeenRawText,
-                        forceCapture = forced
+                        manualForce = forced,
+                        probeTrigger = tapDue
                     )
                     if (outcome.error != null) {
                         consecutiveErrors++
@@ -414,8 +462,20 @@ class ScreenTranslatorService : Service() {
                     }
                 }
 
-                delay(interval)
+                waitForNextScanOrTrigger(interval)
             }
+        }
+    }
+
+    private suspend fun waitForNextScanOrTrigger(intervalMs: Long) {
+        var remaining = intervalMs
+        while (remaining > 0L && serviceScope.isActive && !isPaused) {
+            if (forceRescanRequested) return
+            val tapAt = pendingTapRescanAtMs
+            if (tapAt in 1..SystemClock.uptimeMillis()) return
+            val step = minOf(remaining, 80L)
+            delay(step)
+            remaining -= step
         }
     }
 
@@ -423,6 +483,7 @@ class ScreenTranslatorService : Service() {
         val newVisualSig: ByteArray? = null,
         val newRawText: String? = null,
         val newBlockStamps: List<BlockStamp>? = null,
+        val performedCleanCheck: Boolean = false,
         val error: String? = null
     )
 
@@ -430,11 +491,13 @@ class ScreenTranslatorService : Service() {
         settingsSnapshot: HudSettings,
         lastVisualSig: ByteArray?,
         lastSeenRawText: String,
-        forceCapture: Boolean
+        manualForce: Boolean,
+        probeTrigger: Boolean
     ): CycleResult {
-        val capturedBitmap = captureLatestBitmap() ?: return CycleResult()
+        var capturedBitmap: Bitmap? = null
         var cropResult: ZoneCropResult? = null
         try {
+            capturedBitmap = captureLatestBitmap() ?: return CycleResult()
             val maskRects = listOfNotNull(getViewScreenRect(floatingCardRoot))
             cropResult = withContext(Dispatchers.Default) {
                 engineManager.prepareFrameForZone(
@@ -446,17 +509,18 @@ class ScreenTranslatorService : Service() {
                 )
             }
             capturedBitmap.recycle()
+            capturedBitmap = null
 
             val sig = withContext(Dispatchers.Default) {
                 engineManager.computeLuminanceSignature(cropResult.bitmap)
             }
 
-            if (!forceCapture && !engineManager.isVisuallyDifferent(lastVisualSig, sig)) {
+            if (!manualForce && !probeTrigger && !engineManager.isVisuallyDifferent(lastVisualSig, sig)) {
                 return CycleResult()
             }
 
             // Short settle delay so UI transition/typewriter completes
-            delay(130L)
+            delay(110L)
             val settledBitmap = captureLatestBitmap()
             if (settledBitmap != null) {
                 val settledCrop = withContext(Dispatchers.Default) {
@@ -483,7 +547,7 @@ class ScreenTranslatorService : Service() {
             )
 
             val shouldTranslate = when {
-                forceCapture -> true
+                manualForce -> true
                 localText.isNotBlank() ->
                     engineManager.isTextSignificantlyDifferent(lastSeenRawText, localText)
                 settingsSnapshot.provider == TranslationProvider.OPENAI ->
@@ -521,12 +585,16 @@ class ScreenTranslatorService : Service() {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Floating card translation cycle error", e)
-            return CycleResult(error = e.localizedMessage ?: "Ошибка перевода")
+        } catch (oom: OutOfMemoryError) {
+            Log.e(TAG, "Low memory during floating card translation", oom)
+            engineManager.clearTranslatorCache()
+            return CycleResult()
+        } catch (t: Throwable) {
+            Log.e(TAG, "Floating card translation cycle error", t)
+            return CycleResult(error = t.localizedMessage ?: "Ошибка перевода")
         } finally {
             cropResult?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-            if (!capturedBitmap.isRecycled) capturedBitmap.recycle()
+            capturedBitmap?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -534,52 +602,62 @@ class ScreenTranslatorService : Service() {
         settingsSnapshot: HudSettings,
         lastVisualSig: ByteArray?,
         lastBlockStamps: List<BlockStamp>,
-        forceCapture: Boolean
+        manualForce: Boolean,
+        probeTrigger: Boolean
     ): CycleResult {
-        val probeBitmap = captureLatestBitmap() ?: return CycleResult()
+        var probeBitmap: Bitmap? = null
         var probeCrop: ZoneCropResult? = null
         var cleanCrop: ZoneCropResult? = null
+        var probeSig: ByteArray? = null
 
         try {
-            val maskRects = buildList {
-                getViewScreenRect(miniPillRoot)?.let { add(it) }
-                addAll(activePatchRects)
-            }
-            probeCrop = withContext(Dispatchers.Default) {
-                engineManager.prepareFrameForZone(
-                    fullScreenBitmap = probeBitmap,
-                    zone = settingsSnapshot.captureZone,
-                    overlayRectsInScreen = maskRects,
-                    screenWidth = screenWidth,
-                    screenHeight = screenHeight
-                )
-            }
-            probeBitmap.recycle()
+            if (!manualForce && !probeTrigger) {
+                probeBitmap = captureLatestBitmap() ?: return CycleResult()
+                val maskRects = buildList {
+                    getViewScreenRect(miniPillRoot)?.let { add(it) }
+                    addAll(activePatchRects)
+                }
+                probeCrop = withContext(Dispatchers.Default) {
+                    engineManager.prepareFrameForZone(
+                        fullScreenBitmap = probeBitmap,
+                        zone = settingsSnapshot.captureZone,
+                        overlayRectsInScreen = maskRects,
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight
+                    )
+                }
+                probeBitmap.recycle()
+                probeBitmap = null
 
-            val probeSig = withContext(Dispatchers.Default) {
-                engineManager.computeLuminanceSignature(probeCrop.bitmap)
-            }
-            probeCrop.bitmap.recycle()
-            probeCrop = null
+                probeSig = withContext(Dispatchers.Default) {
+                    engineManager.computeLuminanceSignature(probeCrop.bitmap)
+                }
+                probeCrop.bitmap.recycle()
+                probeCrop = null
 
-            // Zero flicker when screen outside existing patches hasn't changed
-            if (!forceCapture && !engineManager.isVisuallyDifferent(lastVisualSig, probeSig)) {
-                return CycleResult()
+                // Zero flicker when screen outside existing patches hasn't changed and no tap fired
+                if (!engineManager.isVisuallyDifferent(lastVisualSig, probeSig)) {
+                    return CycleResult()
+                }
             }
 
             // Settle briefly, hide patches, flush stale frame, and read clean original text
-            delay(120L)
-            inPlaceOverlayView?.visibility = View.INVISIBLE
-            runCatching { imageReader?.acquireLatestImage()?.close() }
-            delay(115L)
-            val cleanBitmap = captureLatestBitmap()
+            delay(95L)
+            var cleanBitmap: Bitmap? = null
+            try {
+                inPlaceOverlayView?.visibility = View.INVISIBLE
+                runCatching { imageReader?.acquireLatestImage()?.close() }
+                delay(95L)
+                cleanBitmap = captureLatestBitmap()
+            } finally {
+                inPlaceOverlayView?.visibility = View.VISIBLE
+            }
+
             if (!serviceScope.isActive || isPaused || mediaProjection == null) {
                 inPlaceOverlayView?.clearPatches()
-                inPlaceOverlayView?.visibility = View.VISIBLE
                 cleanBitmap?.recycle()
                 return CycleResult(newBlockStamps = emptyList())
             }
-            inPlaceOverlayView?.visibility = View.VISIBLE
 
             if (cleanBitmap == null) return CycleResult()
 
@@ -609,11 +687,18 @@ class ScreenTranslatorService : Service() {
             if (blocks.isEmpty()) {
                 activePatchRects = emptyList()
                 inPlaceOverlayView?.clearPatches()
-                return CycleResult(newVisualSig = probeSig, newBlockStamps = emptyList())
+                return CycleResult(
+                    newVisualSig = probeSig,
+                    newBlockStamps = emptyList(),
+                    performedCleanCheck = true
+                )
             }
 
-            if (!forceCapture && !engineManager.hasInPlaceBlocksChanged(lastBlockStamps, blocks)) {
-                return CycleResult(newVisualSig = probeSig)
+            if (!manualForce && !engineManager.hasInPlaceBlocksChanged(lastBlockStamps, blocks)) {
+                return CycleResult(
+                    newVisualSig = probeSig,
+                    performedCleanCheck = true
+                )
             }
 
             updateRunningState(isTranslating = true)
@@ -630,43 +715,56 @@ class ScreenTranslatorService : Service() {
             // Compute next probe signature masking newly placed patches so steady screen won't re-trigger
             val postBitmap = captureLatestBitmap()
             val nextProbeSig = if (postBitmap != null) {
-                val postMask = buildList {
-                    getViewScreenRect(miniPillRoot)?.let { add(it) }
-                    addAll(activePatchRects)
+                var postCrop: ZoneCropResult? = null
+                try {
+                    val postMask = buildList {
+                        getViewScreenRect(miniPillRoot)?.let { add(it) }
+                        addAll(activePatchRects)
+                    }
+                    postCrop = withContext(Dispatchers.Default) {
+                        engineManager.prepareFrameForZone(
+                            fullScreenBitmap = postBitmap,
+                            zone = settingsSnapshot.captureZone,
+                            overlayRectsInScreen = postMask,
+                            screenWidth = screenWidth,
+                            screenHeight = screenHeight
+                        )
+                    }
+                    postBitmap.recycle()
+                    withContext(Dispatchers.Default) {
+                        engineManager.computeLuminanceSignature(postCrop.bitmap)
+                    }
+                } finally {
+                    postCrop?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                    if (!postBitmap.isRecycled) postBitmap.recycle()
                 }
-                val postCrop = withContext(Dispatchers.Default) {
-                    engineManager.prepareFrameForZone(
-                        fullScreenBitmap = postBitmap,
-                        zone = settingsSnapshot.captureZone,
-                        overlayRectsInScreen = postMask,
-                        screenWidth = screenWidth,
-                        screenHeight = screenHeight
-                    )
-                }
-                postBitmap.recycle()
-                val sig = withContext(Dispatchers.Default) {
-                    engineManager.computeLuminanceSignature(postCrop.bitmap)
-                }
-                postCrop.bitmap.recycle()
-                sig
             } else {
                 probeSig
             }
 
             return CycleResult(
                 newVisualSig = nextProbeSig,
-                newBlockStamps = engineManager.buildBlockStamps(blocks)
+                newBlockStamps = engineManager.buildBlockStamps(blocks),
+                performedCleanCheck = true
             )
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (oom: OutOfMemoryError) {
             inPlaceOverlayView?.visibility = View.VISIBLE
-            Log.e(TAG, "In-place translation cycle error", e)
-            return CycleResult(error = e.localizedMessage ?: "Ошибка перевода")
+            Log.e(TAG, "Low memory during in-place translation", oom)
+            engineManager.clearTranslatorCache()
+            return CycleResult(performedCleanCheck = true)
+        } catch (t: Throwable) {
+            inPlaceOverlayView?.visibility = View.VISIBLE
+            Log.e(TAG, "In-place translation cycle error", t)
+            return CycleResult(
+                performedCleanCheck = true,
+                error = t.localizedMessage ?: "Ошибка перевода"
+            )
         } finally {
             probeCrop?.bitmap?.let { if (!it.isRecycled) it.recycle() }
             cleanCrop?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-            if (!probeBitmap.isRecycled) probeBitmap.recycle()
+            probeBitmap?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
@@ -674,36 +772,47 @@ class ScreenTranslatorService : Service() {
         val reader = imageReader ?: return null
         val image = try {
             reader.acquireLatestImage()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to acquire image from ImageReader", e)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to acquire image from ImageReader", t)
             return null
         } ?: return null
 
+        var rawBitmap: Bitmap? = null
         return try {
             val planes = image.planes
+            if (planes.isEmpty()) return null
             val buffer = planes[0].buffer
             val pixelStride = planes[0].pixelStride
             val rowStride = planes[0].rowStride
             val rowPadding = rowStride - pixelStride * image.width
 
-            val rawBitmap = Bitmap.createBitmap(
+            rawBitmap = Bitmap.createBitmap(
                 image.width + rowPadding / pixelStride,
                 image.height,
                 Bitmap.Config.ARGB_8888
             )
             rawBitmap.copyPixelsFromBuffer(buffer)
             if (rowPadding == 0) {
-                rawBitmap
+                val res = rawBitmap
+                rawBitmap = null
+                res
             } else {
                 val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
                 rawBitmap.recycle()
+                rawBitmap = null
                 cropped
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Bitmap conversion failed", e)
+        } catch (oom: OutOfMemoryError) {
+            Log.e(TAG, "OutOfMemoryError during screen capture", oom)
+            rawBitmap?.let { if (!it.isRecycled) it.recycle() }
+            engineManager.clearTranslatorCache()
+            null
+        } catch (t: Throwable) {
+            Log.e(TAG, "Bitmap conversion failed", t)
+            rawBitmap?.let { if (!it.isRecycled) it.recycle() }
             null
         } finally {
-            image.close()
+            runCatching { image.close() }
         }
     }
 
@@ -859,6 +968,8 @@ class ScreenTranslatorService : Service() {
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         if (currentSettings.ghostMode) {
             flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         }
 
         val maxCardWidth = minOf((screenWidth * 0.90f).roundToInt(), dp(420))
@@ -889,7 +1000,7 @@ class ScreenTranslatorService : Service() {
 
         // 1. Full-screen pass-through canvas drawing translated patches directly over game text
         val canvasView = InPlaceOverlayView(this).apply {
-            updateStyle(currentSettings.hudOpacity, currentSettings.hudFontSizeSp)
+            updateStyle(currentSettings.inPlaceBgOpacity, currentSettings.hudFontSizeSp)
         }
         val fullParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -997,7 +1108,8 @@ class ScreenTranslatorService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -1025,6 +1137,12 @@ class ScreenTranslatorService : Service() {
         var dragging = false
         view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
+                MotionEvent.ACTION_OUTSIDE -> {
+                    if (!isPaused) {
+                        pendingTapRescanAtMs = SystemClock.uptimeMillis() + 260L
+                    }
+                    false
+                }
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
                     initialY = params.y
@@ -1069,6 +1187,8 @@ class ScreenTranslatorService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
             if (settings.ghostMode) {
                 flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            } else {
+                flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
             }
             if (params.flags != flags) {
                 params.flags = flags
@@ -1076,7 +1196,7 @@ class ScreenTranslatorService : Service() {
             }
         }
 
-        inPlaceOverlayView?.updateStyle(settings.hudOpacity, settings.hudFontSizeSp)
+        inPlaceOverlayView?.updateStyle(settings.inPlaceBgOpacity, settings.hudFontSizeSp)
     }
 
     private fun showTranslationInFloatingCard(record: TranslationRecord) {

@@ -65,7 +65,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val modelMessage: StateFlow<String?> = _modelMessage.asStateFlow()
 
     init {
-        refreshOfflineModels()
+        viewModelScope.launch {
+            engineManager.ensureDefaultRussianAndEnglishModels { codes ->
+                _downloadedModelCodes.value = codes
+            }
+        }
     }
 
     fun startTranslatorService(resultCode: Int, data: Intent) {
@@ -156,6 +160,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setHudOpacity(opacity: Float) {
         viewModelScope.launch { settingsRepository.updateHudOpacity(opacity) }
+    }
+
+    fun setInPlaceBgOpacity(opacity: Float) {
+        viewModelScope.launch { settingsRepository.updateInPlaceBgOpacity(opacity) }
     }
 
     fun setHudFontSize(fontSizeSp: Float) {

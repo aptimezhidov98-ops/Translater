@@ -486,12 +486,13 @@ fun LiveHudPreviewCard(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            InPlaceMockBadge(text = "Буры")
-                            InPlaceMockBadge(text = "Шанс крита")
-                            InPlaceMockBadge(text = "Сброс")
+                            InPlaceMockBadge(text = "Буры", bgOpacity = settings.inPlaceBgOpacity)
+                            InPlaceMockBadge(text = "Шанс крита", bgOpacity = settings.inPlaceBgOpacity)
+                            InPlaceMockBadge(text = "Сброс", bgOpacity = settings.inPlaceBgOpacity)
                         }
                         InPlaceMockBadge(
-                            text = "Авто-нажатия: 2/сек. Каждое нажатие наносит 1% урона."
+                            text = "Авто-нажатия: 2/сек. Каждое нажатие наносит 1% урона.",
+                            bgOpacity = settings.inPlaceBgOpacity
                         )
                     }
                 }
@@ -501,16 +502,16 @@ fun LiveHudPreviewCard(
 }
 
 @Composable
-private fun InPlaceMockBadge(text: String) {
+private fun InPlaceMockBadge(text: String, bgOpacity: Float) {
     Surface(
         shape = RoundedCornerShape(7.dp),
-        color = MaterialTheme.colorScheme.background,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+        color = Color.Black.copy(alpha = bgOpacity.coerceIn(0.40f, 1.0f)),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-            color = MaterialTheme.colorScheme.onBackground,
+            color = Color.White,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
     }
