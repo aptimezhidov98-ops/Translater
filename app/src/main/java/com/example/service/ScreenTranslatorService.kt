@@ -33,6 +33,7 @@ import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.util.Log
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -121,13 +122,16 @@ class ScreenTranslatorService : Service() {
     private val engineManager = TranslationEngineManager()
 
     private var windowManager: WindowManager? = null
+    private var displayManager: DisplayManager? = null
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private val readerLock = Any()
 
     private var currentSettings = HudSettings()
     private var isPaused = false
     @Volatile private var forceRescanRequested = false
+    @Volatile private var orientationChangedResetPending = false
     @Volatile private var pendingTapRescanAtMs = 0L
     private var lastCleanCheckAtMs = 0L
     private var screenWidth = 1080
@@ -159,6 +163,23 @@ class ScreenTranslatorService : Service() {
     private var miniPauseBtn: ImageButton? = null
     private var activePatchRects: List<Rect> = emptyList()
 
+    private val resizeRunnable = Runnable {
+        if (mediaProjection != null) {
+            resizeVirtualDisplayForCurrentScreen()
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && mediaProjection != null) {
+                mainHandler.removeCallbacks(resizeRunnable)
+                mainHandler.postDelayed(resizeRunnable, 70L)
+            }
+        }
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             Log.d(TAG, "MediaProjection stopped by system")
@@ -170,6 +191,7 @@ class ScreenTranslatorService : Service() {
         super.onCreate()
         settingsRepository = SettingsRepository(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        displayManager = getSystemService(DISPLAY_SERVICE) as DisplayManager
         createNotificationChannel()
 
         serviceScope.launch {
@@ -244,10 +266,8 @@ class ScreenTranslatorService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (mediaProjection != null) {
-            mainHandler.post {
-                recreateVirtualDisplayForCurrentScreen()
-                forceRescanRequested = true
-            }
+            mainHandler.removeCallbacks(resizeRunnable)
+            mainHandler.post(resizeRunnable)
         }
     }
 
@@ -301,6 +321,7 @@ class ScreenTranslatorService : Service() {
         try {
             updateScreenDimensions()
             createVirtualDisplay()
+            displayManager?.registerDisplayListener(displayListener, mainHandler)
             switchOverlayMode(currentSettings.overlayDisplayMode)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start capture session", t)
@@ -313,6 +334,7 @@ class ScreenTranslatorService : Service() {
 
         isPaused = false
         forceRescanRequested = true
+        orientationChangedResetPending = false
         pendingTapRescanAtMs = 0L
         lastCleanCheckAtMs = 0L
         updateRunningState(isTranslating = false)
@@ -352,39 +374,86 @@ class ScreenTranslatorService : Service() {
     @SuppressLint("WrongConstant")
     private fun createVirtualDisplay() {
         val projection = mediaProjection ?: return
-        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
+        synchronized(readerLock) {
+            imageReader = reader
+        }
         virtualDisplay = projection.createVirtualDisplay(
             "LinguaHUD_VirtualDisplay",
             captureWidth,
             captureHeight,
             screenDensity,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
+            reader.surface,
             null,
             mainHandler
         )
     }
 
-    private fun recreateVirtualDisplayForCurrentScreen() {
-        updateScreenDimensions()
-        virtualDisplay?.release()
-        imageReader?.close()
-        createVirtualDisplay()
+    @SuppressLint("WrongConstant")
+    private fun resizeVirtualDisplayForCurrentScreen() {
+        val prevScreenW = screenWidth
+        val prevScreenH = screenHeight
+        val prevCapW = captureWidth
+        val prevCapH = captureHeight
+        val prevDensity = screenDensity
 
+        updateScreenDimensions()
+
+        val sizeChanged = screenWidth != prevScreenW || screenHeight != prevScreenH
+        val captureChanged = captureWidth != prevCapW ||
+            captureHeight != prevCapH ||
+            screenDensity != prevDensity
+
+        if (!sizeChanged && !captureChanged) return
+
+        activePatchRects = emptyList()
+        inPlaceOverlayView?.clearPatches()
+        orientationChangedResetPending = true
+        forceRescanRequested = true
+
+        if (captureChanged) {
+            val vd = virtualDisplay
+            if (vd != null) {
+                try {
+                    val newReader = ImageReader.newInstance(
+                        captureWidth,
+                        captureHeight,
+                        PixelFormat.RGBA_8888,
+                        3
+                    )
+                    val oldReader: ImageReader?
+                    synchronized(readerLock) {
+                        oldReader = imageReader
+                        imageReader = newReader
+                        vd.setSurface(newReader.surface)
+                        vd.resize(captureWidth, captureHeight, screenDensity)
+                    }
+                    runCatching { oldReader?.close() }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to resize VirtualDisplay on orientation change", t)
+                }
+            }
+        }
+
+        val density = resources.displayMetrics.density
         floatingCardParams?.let { params ->
             floatingCardRoot?.let { root ->
-                params.x = params.x.coerceIn(0, (screenWidth - 120).coerceAtLeast(0))
-                params.y = params.y.coerceIn(0, (screenHeight - 160).coerceAtLeast(0))
+                val maxCardWidth = minOf((screenWidth * 0.90f).roundToInt(), (420 * density).roundToInt())
+                params.width = maxCardWidth
+                params.x = params.x.coerceIn(0, (screenWidth - maxCardWidth).coerceAtLeast(0))
+                params.y = params.y.coerceIn(0, (screenHeight - max(120, root.height)).coerceAtLeast(0))
                 runCatching { windowManager?.updateViewLayout(root, params) }
             }
         }
         miniPillParams?.let { params ->
             miniPillRoot?.let { root ->
-                params.x = params.x.coerceIn(0, (screenWidth - 120).coerceAtLeast(0))
-                params.y = params.y.coerceIn(0, (screenHeight - 80).coerceAtLeast(0))
+                params.x = params.x.coerceIn(0, (screenWidth - max(100, root.width)).coerceAtLeast(0))
+                params.y = params.y.coerceIn(0, (screenHeight - max(60, root.height)).coerceAtLeast(0))
                 runCatching { windowManager?.updateViewLayout(root, params) }
             }
         }
+        inPlaceOverlayView?.postInvalidate()
     }
 
     private fun startAutoScanLoop() {
@@ -404,6 +473,14 @@ class ScreenTranslatorService : Service() {
                     pendingTapRescanAtMs = 0L
                     delay(300L)
                     continue
+                }
+
+                if (orientationChangedResetPending) {
+                    orientationChangedResetPending = false
+                    lastVisualSig = null
+                    lastSeenRawText = ""
+                    lastBlockStamps = emptyList()
+                    lastCleanCheckAtMs = 0L
                 }
 
                 val settingsSnapshot = currentSettings
@@ -498,6 +575,11 @@ class ScreenTranslatorService : Service() {
         var cropResult: ZoneCropResult? = null
         try {
             capturedBitmap = captureLatestBitmap() ?: return CycleResult()
+            if (isOrientationMismatched(capturedBitmap)) {
+                capturedBitmap.recycle()
+                capturedBitmap = null
+                return CycleResult()
+            }
             val maskRects = listOfNotNull(getViewScreenRect(floatingCardRoot))
             cropResult = withContext(Dispatchers.Default) {
                 engineManager.prepareFrameForZone(
@@ -613,6 +695,11 @@ class ScreenTranslatorService : Service() {
         try {
             if (!manualForce && !probeTrigger) {
                 probeBitmap = captureLatestBitmap() ?: return CycleResult()
+                if (isOrientationMismatched(probeBitmap)) {
+                    probeBitmap.recycle()
+                    probeBitmap = null
+                    return CycleResult()
+                }
                 val maskRects = buildList {
                     getViewScreenRect(miniPillRoot)?.let { add(it) }
                     addAll(activePatchRects)
@@ -646,7 +733,9 @@ class ScreenTranslatorService : Service() {
             var cleanBitmap: Bitmap? = null
             try {
                 inPlaceOverlayView?.visibility = View.INVISIBLE
-                runCatching { imageReader?.acquireLatestImage()?.close() }
+                synchronized(readerLock) {
+                    runCatching { imageReader?.acquireLatestImage()?.close() }
+                }
                 delay(95L)
                 cleanBitmap = captureLatestBitmap()
             } finally {
@@ -660,6 +749,10 @@ class ScreenTranslatorService : Service() {
             }
 
             if (cleanBitmap == null) return CycleResult()
+            if (isOrientationMismatched(cleanBitmap)) {
+                cleanBitmap.recycle()
+                return CycleResult()
+            }
 
             val pillOnly = listOfNotNull(getViewScreenRect(miniPillRoot))
             cleanCrop = withContext(Dispatchers.Default) {
@@ -768,51 +861,58 @@ class ScreenTranslatorService : Service() {
         }
     }
 
+    private fun isOrientationMismatched(bitmap: Bitmap): Boolean {
+        if (screenWidth == screenHeight || bitmap.width == bitmap.height) return false
+        return (bitmap.width > bitmap.height) != (screenWidth > screenHeight)
+    }
+
     private fun captureLatestBitmap(): Bitmap? {
-        val reader = imageReader ?: return null
-        val image = try {
-            reader.acquireLatestImage()
-        } catch (t: Throwable) {
-            Log.w(TAG, "Failed to acquire image from ImageReader", t)
-            return null
-        } ?: return null
+        synchronized(readerLock) {
+            val reader = imageReader ?: return null
+            val image = try {
+                reader.acquireLatestImage()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to acquire image from ImageReader", t)
+                return null
+            } ?: return null
 
-        var rawBitmap: Bitmap? = null
-        return try {
-            val planes = image.planes
-            if (planes.isEmpty()) return null
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * image.width
+            var rawBitmap: Bitmap? = null
+            return try {
+                val planes = image.planes
+                if (planes.isEmpty()) return null
+                val buffer = planes[0].buffer
+                val pixelStride = planes[0].pixelStride
+                val rowStride = planes[0].rowStride
+                val rowPadding = rowStride - pixelStride * image.width
 
-            rawBitmap = Bitmap.createBitmap(
-                image.width + rowPadding / pixelStride,
-                image.height,
-                Bitmap.Config.ARGB_8888
-            )
-            rawBitmap.copyPixelsFromBuffer(buffer)
-            if (rowPadding == 0) {
-                val res = rawBitmap
-                rawBitmap = null
-                res
-            } else {
-                val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
-                rawBitmap.recycle()
-                rawBitmap = null
-                cropped
+                rawBitmap = Bitmap.createBitmap(
+                    image.width + rowPadding / pixelStride,
+                    image.height,
+                    Bitmap.Config.ARGB_8888
+                )
+                rawBitmap.copyPixelsFromBuffer(buffer)
+                if (rowPadding == 0) {
+                    val res = rawBitmap
+                    rawBitmap = null
+                    res
+                } else {
+                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
+                    rawBitmap.recycle()
+                    rawBitmap = null
+                    cropped
+                }
+            } catch (oom: OutOfMemoryError) {
+                Log.e(TAG, "OutOfMemoryError during screen capture", oom)
+                rawBitmap?.let { if (!it.isRecycled) it.recycle() }
+                engineManager.clearTranslatorCache()
+                null
+            } catch (t: Throwable) {
+                Log.e(TAG, "Bitmap conversion failed", t)
+                rawBitmap?.let { if (!it.isRecycled) it.recycle() }
+                null
+            } finally {
+                runCatching { image.close() }
             }
-        } catch (oom: OutOfMemoryError) {
-            Log.e(TAG, "OutOfMemoryError during screen capture", oom)
-            rawBitmap?.let { if (!it.isRecycled) it.recycle() }
-            engineManager.clearTranslatorCache()
-            null
-        } catch (t: Throwable) {
-            Log.e(TAG, "Bitmap conversion failed", t)
-            rawBitmap?.let { if (!it.isRecycled) it.recycle() }
-            null
-        } finally {
-            runCatching { image.close() }
         }
     }
 
@@ -1363,12 +1463,16 @@ class ScreenTranslatorService : Service() {
     }
 
     private fun cleanupCaptureOnly() {
+        mainHandler.removeCallbacks(resizeRunnable)
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         scanJob?.cancel()
         scanJob = null
         virtualDisplay?.release()
         virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
+        synchronized(readerLock) {
+            runCatching { imageReader?.close() }
+            imageReader = null
+        }
         mediaProjection?.unregisterCallback(projectionCallback)
         mediaProjection?.stop()
         mediaProjection = null
