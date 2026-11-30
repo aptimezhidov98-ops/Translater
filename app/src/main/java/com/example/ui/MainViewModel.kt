@@ -14,13 +14,15 @@ import com.example.data.LiveTranslatorHub
 import com.example.data.SettingsRepository
 import com.example.engine.ScreenAnalysisOutcome
 import com.example.engine.TranslationEngineManager
+import com.example.model.ApiKeyTestState
 import com.example.model.CaptureZone
 import com.example.model.HudSettings
+import com.example.model.OverlayDisplayMode
 import com.example.model.ScreenshotTestState
 import com.example.model.ServiceStatus
 import com.example.model.SourceLanguage
 import com.example.model.TargetLanguage
-import com.example.model.TranslationEngine
+import com.example.model.TranslationProvider
 import com.example.model.TranslationRecord
 import com.example.service.ScreenTranslatorService
 import kotlinx.coroutines.CancellationException
@@ -29,7 +31,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,7 +50,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val serviceStatus: StateFlow<ServiceStatus> = LiveTranslatorHub.serviceStatus
     val latestTranslation: StateFlow<TranslationRecord?> = LiveTranslatorHub.latestTranslation
-    val history: StateFlow<List<TranslationRecord>> = LiveTranslatorHub.history
+
+    private val _apiKeyTestState = MutableStateFlow<ApiKeyTestState>(ApiKeyTestState.Idle)
+    val apiKeyTestState: StateFlow<ApiKeyTestState> = _apiKeyTestState.asStateFlow()
 
     private val _screenshotTestState = MutableStateFlow<ScreenshotTestState>(ScreenshotTestState.Idle)
     val screenshotTestState: StateFlow<ScreenshotTestState> = _screenshotTestState.asStateFlow()
@@ -64,10 +67,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val modelMessage: StateFlow<String?> = _modelMessage.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            val savedHistory = settingsRepository.persistedHistoryFlow.first()
-            LiveTranslatorHub.setInitialHistory(savedHistory)
-        }
         refreshOfflineModels()
     }
 
@@ -81,6 +80,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopTranslatorService() {
         ScreenTranslatorService.stop(getApplication())
+    }
+
+    fun setOverlayDisplayMode(mode: OverlayDisplayMode) {
+        viewModelScope.launch { settingsRepository.updateOverlayDisplayMode(mode) }
     }
 
     fun setSourceLanguage(lang: SourceLanguage) {
@@ -107,8 +110,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsRepository.updateCaptureZone(zone) }
     }
 
-    fun setEngine(engine: TranslationEngine) {
-        viewModelScope.launch { settingsRepository.updateEngine(engine) }
+    fun setProvider(provider: TranslationProvider) {
+        _apiKeyTestState.value = ApiKeyTestState.Idle
+        viewModelScope.launch { settingsRepository.updateProvider(provider) }
+    }
+
+    fun setApiKey(provider: TranslationProvider, key: String) {
+        _apiKeyTestState.value = ApiKeyTestState.Idle
+        viewModelScope.launch { settingsRepository.updateApiKey(provider, key) }
+    }
+
+    fun setProviderModel(provider: TranslationProvider, model: String) {
+        _apiKeyTestState.value = ApiKeyTestState.Idle
+        viewModelScope.launch { settingsRepository.updateProviderModel(provider, model) }
+    }
+
+    fun setCustomEndpoint(url: String) {
+        _apiKeyTestState.value = ApiKeyTestState.Idle
+        viewModelScope.launch { settingsRepository.updateCustomEndpoint(url) }
+    }
+
+    fun testProviderConnection() {
+        if (_apiKeyTestState.value is ApiKeyTestState.Testing) return
+        viewModelScope.launch {
+            _apiKeyTestState.value = ApiKeyTestState.Testing
+            try {
+                val message = engineManager.testProviderConnection(settings.value)
+                _apiKeyTestState.value = ApiKeyTestState.Success(message)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Provider connection test failed", e)
+                _apiKeyTestState.value = ApiKeyTestState.Error(
+                    e.localizedMessage ?: "Не удалось подключиться к провайдеру."
+                )
+            }
+        }
+    }
+
+    fun resetApiKeyTest() {
+        _apiKeyTestState.value = ApiKeyTestState.Idle
     }
 
     fun setScanInterval(intervalMs: Long) {
@@ -131,11 +172,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsRepository.updateGhostMode(ghost) }
     }
 
-    fun clearHistory() {
-        LiveTranslatorHub.clearHistory()
-        viewModelScope.launch { settingsRepository.clearPersistedHistory() }
-    }
-
     fun translateScreenshotUri(uri: Uri) {
         viewModelScope.launch {
             _screenshotTestState.value = ScreenshotTestState.Loading
@@ -145,31 +181,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     loadBitmapFromUri(uri)
                 }
                 val currentSettings = settings.value
-                val prepared = withContext(Dispatchers.Default) {
+                val cropResult = withContext(Dispatchers.Default) {
                     engineManager.prepareFrameForZone(
                         fullScreenBitmap = bitmap,
                         zone = currentSettings.captureZone,
-                        overlayScreenRect = null,
+                        overlayRectsInScreen = emptyList(),
                         screenWidth = bitmap.width,
                         screenHeight = bitmap.height
                     )
                 }
                 val localHint = engineManager.recognizeLocalText(
-                    prepared,
+                    cropResult.bitmap,
                     currentSettings.sourceLanguage.script
                 ).takeIf { it.isNotBlank() }
 
                 val outcome = engineManager.translateBitmap(
-                    bitmap = prepared,
+                    bitmap = cropResult.bitmap,
                     settings = currentSettings,
                     ocrHint = localHint
                 )
-                if (prepared !== bitmap) prepared.recycle()
+                if (cropResult.bitmap !== bitmap) cropResult.bitmap.recycle()
 
                 when (outcome) {
                     is ScreenAnalysisOutcome.Translated -> {
                         LiveTranslatorHub.pushTranslation(outcome.record)
-                        settingsRepository.saveHistory(LiveTranslatorHub.history.value)
                         _screenshotTestState.value = ScreenshotTestState.Success(outcome.record)
                     }
                     ScreenAnalysisOutcome.NoTextFound -> {
@@ -234,10 +269,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { refreshOfflineModels() }
                 .onFailure { Log.e(TAG, "Failed to delete offline model $code", it) }
         }
-    }
-
-    fun clearModelMessage() {
-        _modelMessage.value = null
     }
 
     private fun loadBitmapFromUri(uri: Uri): Bitmap {

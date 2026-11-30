@@ -24,10 +24,8 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
@@ -53,9 +51,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.core.configureAppCheck
 import com.example.ui.MainViewModel
-import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.LinguaHudTheme
@@ -63,17 +59,12 @@ import kotlinx.coroutines.launch
 
 private enum class AppTab(val labelRu: String) {
     HOME("Главная"),
-    HISTORY("История"),
     SETTINGS("Настройки")
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // Configure Firebase App Check before Compose UI or ViewModel creation
-        configureAppCheck(this, intent)
-
         enableEdgeToEdge()
         setContent {
             LinguaHudTheme {
@@ -93,7 +84,7 @@ private fun LinguaHudApp(viewModel: MainViewModel = viewModel()) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val serviceStatus by viewModel.serviceStatus.collectAsStateWithLifecycle()
     val latestTranslation by viewModel.latestTranslation.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
+    val apiKeyTestState by viewModel.apiKeyTestState.collectAsStateWithLifecycle()
     val screenshotTestState by viewModel.screenshotTestState.collectAsStateWithLifecycle()
     val downloadedModels by viewModel.downloadedModelCodes.collectAsStateWithLifecycle()
     val downloadingModel by viewModel.downloadingModelCode.collectAsStateWithLifecycle()
@@ -198,7 +189,6 @@ private fun LinguaHudApp(viewModel: MainViewModel = viewModel()) {
                     val isSelected = selectedTab == tab
                     val (selectedIcon, unselectedIcon) = when (tab) {
                         AppTab.HOME -> Icons.Rounded.Home to Icons.Outlined.Home
-                        AppTab.HISTORY -> Icons.Rounded.History to Icons.Outlined.History
                         AppTab.SETTINGS -> Icons.Rounded.Tune to Icons.Outlined.Tune
                     }
                     NavigationBarItem(
@@ -242,24 +232,25 @@ private fun LinguaHudApp(viewModel: MainViewModel = viewModel()) {
                         )
                     },
                     onDismissScreenshotResult = viewModel::dismissScreenshotResult,
+                    onOverlayModeSelected = viewModel::setOverlayDisplayMode,
                     onSourceLanguageSelected = viewModel::setSourceLanguage,
                     onTargetLanguageSelected = viewModel::setTargetLanguage,
                     onSwapLanguages = viewModel::swapLanguagesIfPossible,
                     onZoneSelected = viewModel::setCaptureZone,
-                    onEngineSelected = viewModel::setEngine
-                )
-                AppTab.HISTORY -> HistoryScreen(
-                    history = history,
-                    onClearHistory = viewModel::clearHistory,
-                    onCopiedNotice = { msg ->
-                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                    }
+                    onProviderSelected = viewModel::setProvider,
+                    onOpenSettings = { selectedTab = AppTab.SETTINGS }
                 )
                 AppTab.SETTINGS -> SettingsScreen(
                     settings = settings,
+                    apiKeyTestState = apiKeyTestState,
                     downloadedModelCodes = downloadedModels,
                     downloadingModelCode = downloadingModel,
                     modelMessage = modelMessage,
+                    onProviderSelected = viewModel::setProvider,
+                    onApiKeyChange = viewModel::setApiKey,
+                    onProviderModelChange = viewModel::setProviderModel,
+                    onCustomEndpointChange = viewModel::setCustomEndpoint,
+                    onTestConnection = viewModel::testProviderConnection,
                     onScanIntervalChange = viewModel::setScanInterval,
                     onHudOpacityChange = viewModel::setHudOpacity,
                     onHudFontSizeChange = viewModel::setHudFontSize,

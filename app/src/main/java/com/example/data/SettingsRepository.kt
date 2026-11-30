@@ -11,18 +11,17 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.CaptureZone
 import com.example.model.HudSettings
+import com.example.model.OverlayDisplayMode
 import com.example.model.ServiceStatus
 import com.example.model.SourceLanguage
 import com.example.model.TargetLanguage
-import com.example.model.TranslationEngine
+import com.example.model.TranslationProvider
 import com.example.model.TranslationRecord
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
-import org.json.JSONArray
-import org.json.JSONObject
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "linguahud_prefs")
 
@@ -33,51 +32,51 @@ object LiveTranslatorHub {
     private val _latestTranslation = MutableStateFlow<TranslationRecord?>(null)
     val latestTranslation: StateFlow<TranslationRecord?> = _latestTranslation.asStateFlow()
 
-    private val _history = MutableStateFlow<List<TranslationRecord>>(emptyList())
-    val history: StateFlow<List<TranslationRecord>> = _history.asStateFlow()
-
     fun updateServiceStatus(status: ServiceStatus) {
         _serviceStatus.value = status
     }
 
     fun pushTranslation(record: TranslationRecord) {
         _latestTranslation.value = record
-        val current = _history.value
-        // Avoid duplicating identical consecutive entries
-        if (current.firstOrNull()?.translatedText == record.translatedText) return
-        _history.value = (listOf(record) + current).take(100)
-    }
-
-    fun setInitialHistory(items: List<TranslationRecord>) {
-        if (_history.value.isEmpty() && items.isNotEmpty()) {
-            _history.value = items
-            _latestTranslation.value = items.firstOrNull()
-        }
-    }
-
-    fun clearHistory() {
-        _history.value = emptyList()
-        _latestTranslation.value = null
     }
 }
 
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
+        val OVERLAY_MODE = stringPreferencesKey("overlay_display_mode")
         val SOURCE_LANG = stringPreferencesKey("source_lang")
         val TARGET_LANG = stringPreferencesKey("target_lang")
         val CAPTURE_ZONE = stringPreferencesKey("capture_zone")
-        val ENGINE = stringPreferencesKey("engine")
+        val PROVIDER = stringPreferencesKey("translation_provider")
+        val CUSTOM_ENDPOINT = stringPreferencesKey("custom_endpoint_url")
         val SCAN_INTERVAL = longPreferencesKey("scan_interval_ms")
         val HUD_OPACITY = floatPreferencesKey("hud_opacity")
         val HUD_FONT_SIZE = floatPreferencesKey("hud_font_size_sp")
         val SHOW_ORIGINAL = booleanPreferencesKey("show_original")
         val GHOST_MODE = booleanPreferencesKey("ghost_mode")
-        val HISTORY_JSON = stringPreferencesKey("history_json")
+
+        fun apiKeyFor(providerId: String) = stringPreferencesKey("api_key_$providerId")
+        fun modelFor(providerId: String) = stringPreferencesKey("model_name_$providerId")
     }
 
     val settingsFlow: Flow<HudSettings> = context.dataStore.data.map { prefs ->
+        val keysMap = buildMap {
+            TranslationProvider.entries.forEach { p ->
+                val v = prefs[Keys.apiKeyFor(p.id)].orEmpty()
+                if (v.isNotEmpty()) put(p.id, v)
+            }
+        }
+        val modelsMap = buildMap {
+            TranslationProvider.entries.forEach { p ->
+                val m = prefs[Keys.modelFor(p.id)].orEmpty()
+                if (m.isNotEmpty()) put(p.id, m)
+            }
+        }
         HudSettings(
+            overlayDisplayMode = OverlayDisplayMode.fromId(
+                prefs[Keys.OVERLAY_MODE] ?: OverlayDisplayMode.FLOATING_CARD.id
+            ),
             sourceLanguage = SourceLanguage.fromCode(
                 prefs[Keys.SOURCE_LANG] ?: SourceLanguage.AUTO.code
             ),
@@ -87,9 +86,13 @@ class SettingsRepository(private val context: Context) {
             captureZone = CaptureZone.fromId(
                 prefs[Keys.CAPTURE_ZONE] ?: CaptureZone.FULL_SCREEN.id
             ),
-            engine = TranslationEngine.fromId(
-                prefs[Keys.ENGINE] ?: TranslationEngine.GEMINI_LITE.id
+            provider = TranslationProvider.fromId(
+                prefs[Keys.PROVIDER] ?: TranslationProvider.OPENAI.id
             ),
+            apiKeys = keysMap,
+            providerModels = modelsMap,
+            customEndpointUrl = prefs[Keys.CUSTOM_ENDPOINT]
+                ?: TranslationProvider.CUSTOM_OPENAI.defaultEndpoint,
             scanIntervalMs = prefs[Keys.SCAN_INTERVAL] ?: 1300L,
             hudOpacity = prefs[Keys.HUD_OPACITY] ?: 0.88f,
             hudFontSizeSp = prefs[Keys.HUD_FONT_SIZE] ?: 15f,
@@ -98,8 +101,8 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    val persistedHistoryFlow: Flow<List<TranslationRecord>> = context.dataStore.data.map { prefs ->
-        parseHistoryJson(prefs[Keys.HISTORY_JSON].orEmpty())
+    suspend fun updateOverlayDisplayMode(mode: OverlayDisplayMode) {
+        context.dataStore.edit { it[Keys.OVERLAY_MODE] = mode.id }
     }
 
     suspend fun updateSourceLanguage(lang: SourceLanguage) {
@@ -114,8 +117,34 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.CAPTURE_ZONE] = zone.id }
     }
 
-    suspend fun updateEngine(engine: TranslationEngine) {
-        context.dataStore.edit { it[Keys.ENGINE] = engine.id }
+    suspend fun updateProvider(provider: TranslationProvider) {
+        context.dataStore.edit { it[Keys.PROVIDER] = provider.id }
+    }
+
+    suspend fun updateApiKey(provider: TranslationProvider, apiKey: String) {
+        context.dataStore.edit { prefs ->
+            val trimmed = apiKey.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.apiKeyFor(provider.id))
+            } else {
+                prefs[Keys.apiKeyFor(provider.id)] = trimmed
+            }
+        }
+    }
+
+    suspend fun updateProviderModel(provider: TranslationProvider, modelName: String) {
+        context.dataStore.edit { prefs ->
+            val trimmed = modelName.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.modelFor(provider.id))
+            } else {
+                prefs[Keys.modelFor(provider.id)] = trimmed
+            }
+        }
+    }
+
+    suspend fun updateCustomEndpoint(url: String) {
+        context.dataStore.edit { it[Keys.CUSTOM_ENDPOINT] = url.trim() }
     }
 
     suspend fun updateScanInterval(intervalMs: Long) {
@@ -136,51 +165,5 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateGhostMode(ghost: Boolean) {
         context.dataStore.edit { it[Keys.GHOST_MODE] = ghost }
-    }
-
-    suspend fun saveHistory(records: List<TranslationRecord>) {
-        val json = serializeHistoryJson(records.take(100))
-        context.dataStore.edit { it[Keys.HISTORY_JSON] = json }
-    }
-
-    suspend fun clearPersistedHistory() {
-        context.dataStore.edit { it.remove(Keys.HISTORY_JSON) }
-    }
-
-    private fun serializeHistoryJson(records: List<TranslationRecord>): String {
-        val array = JSONArray()
-        records.forEach { item ->
-            array.put(
-                JSONObject().apply {
-                    put("id", item.id)
-                    put("originalText", item.originalText)
-                    put("translatedText", item.translatedText)
-                    put("detectedLang", item.detectedLang)
-                    put("targetLang", item.targetLang)
-                    put("engineUsed", item.engineUsed)
-                    put("timestampMs", item.timestampMs)
-                }
-            )
-        }
-        return array.toString()
-    }
-
-    private fun parseHistoryJson(raw: String): List<TranslationRecord> {
-        if (raw.isBlank()) return emptyList()
-        return runCatching {
-            val array = JSONArray(raw)
-            (0 until array.length()).mapNotNull { idx ->
-                val obj = array.optJSONObject(idx) ?: return@mapNotNull null
-                TranslationRecord(
-                    id = obj.optString("id"),
-                    originalText = obj.optString("originalText"),
-                    translatedText = obj.optString("translatedText"),
-                    detectedLang = obj.optString("detectedLang"),
-                    targetLang = obj.optString("targetLang"),
-                    engineUsed = obj.optString("engineUsed"),
-                    timestampMs = obj.optLong("timestampMs")
-                )
-            }
-        }.getOrDefault(emptyList())
     }
 }

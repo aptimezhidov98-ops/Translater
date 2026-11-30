@@ -5,20 +5,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.util.Base64
 import android.util.Log
 import com.example.model.CaptureZone
 import com.example.model.HudSettings
+import com.example.model.InPlaceTextPatch
 import com.example.model.ScriptType
 import com.example.model.SourceLanguage
-import com.example.model.TargetLanguage
-import com.example.model.TranslationEngine
+import com.example.model.TranslationProvider
 import com.example.model.TranslationRecord
 import com.google.android.gms.tasks.Task
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.languageid.LanguageIdentification
@@ -32,17 +28,25 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 
 private const val TAG = "TranslationEngineMgr"
@@ -65,7 +69,35 @@ sealed interface ScreenAnalysisOutcome {
     data class Translated(val record: TranslationRecord) : ScreenAnalysisOutcome
 }
 
+data class InPlaceTranslationOutcome(
+    val patches: List<InPlaceTextPatch>,
+    val summaryRecord: TranslationRecord?
+)
+
+data class RecognizedBlock(
+    val text: String,
+    val zoneRect: Rect,
+    val screenRect: Rect,
+    val sampledBgColor: Int,
+    val contrastTextColor: Int
+)
+
+data class ZoneCropResult(
+    val bitmap: Bitmap,
+    val cropTopPx: Int,
+    val fullBitmapWidth: Int,
+    val fullBitmapHeight: Int
+)
+
 class TranslationEngineManager {
+
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val latinRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -87,59 +119,52 @@ class TranslationEngineManager {
     }
     private val translatorCache = ConcurrentHashMap<String, com.google.mlkit.nl.translate.Translator>()
 
-    private val translationJsonSchema = Schema.obj(
-        properties = mapOf(
-            "hasGameText" to Schema.boolean(
-                description = "True if the image contains readable game dialogue, quest text, or UI labels"
-            ),
-            "detectedLanguage" to Schema.string(
-                description = "Two-letter ISO 639-1 code of the detected text (e.g. en, ja, ko, zh, ru)"
-            ),
-            "originalText" to Schema.string(
-                description = "Main readable game text or dialogue extracted from the screenshot"
-            ),
-            "translatedText" to Schema.string(
-                description = "Natural, concise translation into the requested target language suitable for floating game subtitles"
+    private fun requireKey(settings: HudSettings): String {
+        val key = settings.activeApiKey()
+        if (settings.provider.requiresApiKey && key.isBlank()) {
+            throw IllegalStateException(
+                "Не указан API-ключ для ${settings.provider.labelRu}. Введите свой ключ в разделе «Настройки» или выберите «Офлайн (На устройстве)»."
             )
-        ),
-        optionalProperties = listOf("originalText", "translatedText")
-    )
-
-    private val geminiLiteModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = translationJsonSchema
-                temperature = 0.2f
-            }
-        )
+        }
+        return key
     }
 
-    private val geminiFlashModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = translationJsonSchema
-                temperature = 0.2f
+    private fun resolveEndpoint(settings: HudSettings): String {
+        return when (settings.provider) {
+            TranslationProvider.CUSTOM_OPENAI -> {
+                val url = settings.customEndpointUrl.trim()
+                if (!url.startsWith("http")) {
+                    throw IllegalStateException("Укажите корректный URL сервера (http:// или https://) в Настройках.")
+                }
+                if (url.endsWith("/chat/completions")) url
+                else if (url.endsWith("/v1")) "$url/chat/completions"
+                else if (url.endsWith("/")) "${url}chat/completions"
+                else url
             }
-        )
+            TranslationProvider.DEEPL -> {
+                val key = settings.activeApiKey()
+                if (key.endsWith(":fx")) {
+                    "https://api-free.deepl.com/v2/translate"
+                } else {
+                    "https://api.deepl.com/v2/translate"
+                }
+            }
+            else -> settings.provider.defaultEndpoint
+        }
     }
 
     fun prepareFrameForZone(
         fullScreenBitmap: Bitmap,
         zone: CaptureZone,
-        overlayScreenRect: Rect?,
+        overlayRectsInScreen: List<Rect>,
         screenWidth: Int,
         screenHeight: Int
-    ): Bitmap {
+    ): ZoneCropResult {
         val bw = fullScreenBitmap.width
         val bh = fullScreenBitmap.height
 
-        // First mask out our own floating HUD overlay on a mutable copy so it never translates itself
         val maskedFull = fullScreenBitmap.copy(Bitmap.Config.ARGB_8888, true)
-        if (overlayScreenRect != null && screenWidth > 0 && screenHeight > 0) {
+        if (overlayRectsInScreen.isNotEmpty() && screenWidth > 0 && screenHeight > 0) {
             val scaleX = bw.toFloat() / screenWidth.toFloat()
             val scaleY = bh.toFloat() / screenHeight.toFloat()
             val canvas = Canvas(maskedFull)
@@ -147,17 +172,19 @@ class TranslationEngineManager {
                 color = Color.BLACK
                 style = Paint.Style.FILL
             }
-            val left = (overlayScreenRect.left * scaleX - 6f).coerceIn(0f, bw.toFloat())
-            val top = (overlayScreenRect.top * scaleY - 6f).coerceIn(0f, bh.toFloat())
-            val right = (overlayScreenRect.right * scaleX + 6f).coerceIn(0f, bw.toFloat())
-            val bottom = (overlayScreenRect.bottom * scaleY + 6f).coerceIn(0f, bh.toFloat())
-            if (right > left && bottom > top) {
-                canvas.drawRect(left, top, right, bottom, paint)
+            overlayRectsInScreen.forEach { rect ->
+                val left = (rect.left * scaleX - 4f).coerceIn(0f, bw.toFloat())
+                val top = (rect.top * scaleY - 4f).coerceIn(0f, bh.toFloat())
+                val right = (rect.right * scaleX + 4f).coerceIn(0f, bw.toFloat())
+                val bottom = (rect.bottom * scaleY + 4f).coerceIn(0f, bh.toFloat())
+                if (right > left && bottom > top) {
+                    canvas.drawRect(left, top, right, bottom, paint)
+                }
             }
         }
 
         val (cropTopFrac, cropHeightFrac) = when (zone) {
-            CaptureZone.FULL_SCREEN -> 0.04f to 0.92f
+            CaptureZone.FULL_SCREEN -> 0.03f to 0.94f
             CaptureZone.BOTTOM_DIALOGUE -> 0.56f to 0.42f
             CaptureZone.CENTER_ACTION -> 0.25f to 0.50f
             CaptureZone.TOP_BAR -> 0.03f to 0.33f
@@ -169,7 +196,12 @@ class TranslationEngineManager {
         if (cropped !== maskedFull) {
             maskedFull.recycle()
         }
-        return cropped
+        return ZoneCropResult(
+            bitmap = cropped,
+            cropTopPx = y,
+            fullBitmapWidth = bw,
+            fullBitmapHeight = bh
+        )
     }
 
     fun computeLuminanceSignature(bitmap: Bitmap): ByteArray {
@@ -232,6 +264,27 @@ class TranslationEngineManager {
     }
 
     suspend fun recognizeLocalText(bitmap: Bitmap, script: ScriptType): String {
+        val blocks = recognizeTextBlocks(
+            bitmap = bitmap,
+            script = script,
+            cropTopPx = 0,
+            fullBitmapWidth = bitmap.width,
+            fullBitmapHeight = bitmap.height,
+            screenWidth = bitmap.width,
+            screenHeight = bitmap.height
+        )
+        return blocks.joinToString("\n") { it.text }.trim()
+    }
+
+    suspend fun recognizeTextBlocks(
+        bitmap: Bitmap,
+        script: ScriptType,
+        cropTopPx: Int,
+        fullBitmapWidth: Int,
+        fullBitmapHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): List<RecognizedBlock> {
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         val recognizer = when (script) {
             ScriptType.LATIN -> latinRecognizer
@@ -240,11 +293,96 @@ class TranslationEngineManager {
             ScriptType.CHINESE -> chineseRecognizer
         }
         val visionText = recognizer.process(inputImage).awaitResult()
-        // Filter tiny 1-2 char UI noise like "HP", "0", "x" when full sentence blocks exist
-        val blocks = visionText.textBlocks
-            .map { it.text.trim() }
-            .filter { it.length >= 2 }
-        return blocks.joinToString("\n").trim()
+        val scaleX = if (fullBitmapWidth > 0) screenWidth.toFloat() / fullBitmapWidth.toFloat() else 1f
+        val scaleY = if (fullBitmapHeight > 0) screenHeight.toFloat() / fullBitmapHeight.toFloat() else 1f
+
+        return visionText.textBlocks.mapNotNull { block ->
+            val raw = block.text.trim()
+            val box = block.boundingBox ?: return@mapNotNull null
+            if (raw.length < 2 || !raw.any { it.isLetter() }) return@mapNotNull null
+
+            val padX = 6
+            val padY = 4
+            val screenRect = Rect(
+                ((box.left - padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
+                ((box.top + cropTopPx - padY) * scaleY).roundToInt().coerceIn(0, screenHeight),
+                ((box.right + padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
+                ((box.bottom + cropTopPx + padY) * scaleY).roundToInt().coerceIn(0, screenHeight)
+            )
+            if (screenRect.width() < 8 || screenRect.height() < 8) return@mapNotNull null
+
+            val bgColor = sampleSurroundingColor(bitmap, box)
+            val textColor = pickContrastColor(bgColor)
+            RecognizedBlock(
+                text = raw,
+                zoneRect = box,
+                screenRect = screenRect,
+                sampledBgColor = bgColor,
+                contrastTextColor = textColor
+            )
+        }
+    }
+
+    private fun sampleSurroundingColor(bitmap: Bitmap, box: Rect): Int {
+        val w = bitmap.width
+        val h = bitmap.height
+        val samplePoints = listOf(
+            (box.left - 3).coerceIn(0, w - 1) to (box.top - 3).coerceIn(0, h - 1),
+            (box.right + 3).coerceIn(0, w - 1) to (box.top - 3).coerceIn(0, h - 1),
+            (box.left - 3).coerceIn(0, w - 1) to (box.bottom + 3).coerceIn(0, h - 1),
+            (box.right + 3).coerceIn(0, w - 1) to (box.bottom + 3).coerceIn(0, h - 1),
+            ((box.left + box.right) / 2).coerceIn(0, w - 1) to (box.top - 4).coerceIn(0, h - 1),
+            ((box.left + box.right) / 2).coerceIn(0, w - 1) to (box.bottom + 4).coerceIn(0, h - 1)
+        )
+        var rSum = 0L
+        var gSum = 0L
+        var bSum = 0L
+        for ((x, y) in samplePoints) {
+            val c = bitmap.getPixel(x, y)
+            rSum += Color.red(c)
+            gSum += Color.green(c)
+            bSum += Color.blue(c)
+        }
+        val n = samplePoints.size
+        return Color.argb(
+            240,
+            (rSum / n).toInt().coerceIn(0, 255),
+            (gSum / n).toInt().coerceIn(0, 255),
+            (bSum / n).toInt().coerceIn(0, 255)
+        )
+    }
+
+    private fun pickContrastColor(bgColor: Int): Int {
+        val luminance = (0.299 * Color.red(bgColor) +
+            0.587 * Color.green(bgColor) +
+            0.114 * Color.blue(bgColor)) / 255.0
+        return if (luminance > 0.58) Color.parseColor("#0F172A") else Color.parseColor("#F8FAFC")
+    }
+
+    suspend fun testProviderConnection(settings: HudSettings): String {
+        return when (settings.provider) {
+            TranslationProvider.OFFLINE_MLKIT -> "Офлайн-режим готов к работе без ключа."
+            TranslationProvider.DEEPL -> {
+                val res = translateStringsWithDeepL(listOf("New quest unlocked"), settings)
+                val sample = res.second.firstOrNull().orEmpty()
+                "Ключ DeepL работает! Пример: «$sample»"
+            }
+            TranslationProvider.OPENAI,
+            TranslationProvider.GROQ,
+            TranslationProvider.OPENROUTER,
+            TranslationProvider.CUSTOM_OPENAI -> {
+                val testBlock = RecognizedBlock(
+                    text = "New quest unlocked",
+                    zoneRect = Rect(),
+                    screenRect = Rect(),
+                    sampledBgColor = Color.BLACK,
+                    contrastTextColor = Color.WHITE
+                )
+                val res = translateBlockBatchWithOpenAiCompatible(listOf(testBlock), settings)
+                val sample = res.second[0].orEmpty()
+                "Подключение к ${settings.provider.labelRu} успешно! Пример: «$sample»"
+            }
+        }
     }
 
     suspend fun translateBitmap(
@@ -254,11 +392,43 @@ class TranslationEngineManager {
     ): ScreenAnalysisOutcome {
         val downscaled = downscaleForInference(bitmap, maxSide = 1080)
         try {
-            return when (settings.engine) {
-                TranslationEngine.GEMINI_LITE, TranslationEngine.GEMINI_FLASH -> {
-                    translateWithGemini(downscaled, settings, ocrHint)
+            return when (settings.provider) {
+                TranslationProvider.OPENAI -> {
+                    translateImageWithOpenAi(downscaled, settings, ocrHint)
                 }
-                TranslationEngine.OFFLINE_MLKIT -> {
+                TranslationProvider.GROQ,
+                TranslationProvider.OPENROUTER,
+                TranslationProvider.CUSTOM_OPENAI -> {
+                    val rawText = ocrHint?.takeIf { it.isNotBlank() }
+                        ?: recognizeLocalText(downscaled, settings.sourceLanguage.script)
+                    if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+                    translateTextViaOpenAiCompatible(rawText, settings)
+                }
+                TranslationProvider.DEEPL -> {
+                    val rawText = ocrHint?.takeIf { it.isNotBlank() }
+                        ?: recognizeLocalText(downscaled, settings.sourceLanguage.script)
+                    if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+                    val (detectedLang, list) = translateStringsWithDeepL(listOf(rawText), settings)
+                    val translated = list.firstOrNull()?.trim().orEmpty()
+                    if (translated.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+                    if (detectedLang.equals(settings.targetLanguage.code, ignoreCase = true) &&
+                        translated.equals(rawText, ignoreCase = true)
+                    ) {
+                        return ScreenAnalysisOutcome.SameLanguageSkipped
+                    }
+                    ScreenAnalysisOutcome.Translated(
+                        TranslationRecord(
+                            id = UUID.randomUUID().toString(),
+                            originalText = rawText,
+                            translatedText = translated,
+                            detectedLang = detectedLang.uppercase(),
+                            targetLang = settings.targetLanguage.badge,
+                            engineUsed = settings.provider.labelRu,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                TranslationProvider.OFFLINE_MLKIT -> {
                     translateWithMlKitOffline(downscaled, settings, ocrHint)
                 }
             }
@@ -269,15 +439,117 @@ class TranslationEngineManager {
         }
     }
 
-    private suspend fun translateWithGemini(
+    suspend fun translateInPlaceBlocks(
+        blocks: List<RecognizedBlock>,
+        settings: HudSettings
+    ): InPlaceTranslationOutcome {
+        if (blocks.isEmpty()) return InPlaceTranslationOutcome(emptyList(), null)
+
+        val patches: List<InPlaceTextPatch>
+        val detectedLangBadge: String
+
+        when (settings.provider) {
+            TranslationProvider.OPENAI,
+            TranslationProvider.GROQ,
+            TranslationProvider.OPENROUTER,
+            TranslationProvider.CUSTOM_OPENAI -> {
+                val batchResult = translateBlockBatchWithOpenAiCompatible(blocks, settings)
+                detectedLangBadge = batchResult.first
+                val map = batchResult.second
+                patches = blocks.mapIndexedNotNull { index, block ->
+                    val translated = map[index]?.trim().orEmpty()
+                    if (translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
+                        null
+                    } else {
+                        InPlaceTextPatch(
+                            screenRect = block.screenRect,
+                            backgroundColor = block.sampledBgColor,
+                            textColor = block.contrastTextColor,
+                            originalText = block.text,
+                            translatedText = translated
+                        )
+                    }
+                }
+            }
+            TranslationProvider.DEEPL -> {
+                val (detected, translations) = translateStringsWithDeepL(
+                    texts = blocks.map { it.text },
+                    settings = settings
+                )
+                detectedLangBadge = detected.uppercase()
+                patches = blocks.mapIndexedNotNull { index, block ->
+                    val translated = translations.getOrNull(index)?.trim().orEmpty()
+                    if (translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
+                        null
+                    } else {
+                        InPlaceTextPatch(
+                            screenRect = block.screenRect,
+                            backgroundColor = block.sampledBgColor,
+                            textColor = block.contrastTextColor,
+                            originalText = block.text,
+                            translatedText = translated
+                        )
+                    }
+                }
+            }
+            TranslationProvider.OFFLINE_MLKIT -> {
+                val combinedSample = blocks.joinToString(" ") { it.text }.take(250)
+                val resolvedSourceCode = resolveMlKitSourceCode(combinedSample, settings.sourceLanguage)
+                val targetCode = settings.targetLanguage.mlkitTranslateCode
+                if (resolvedSourceCode == targetCode) {
+                    return InPlaceTranslationOutcome(emptyList(), null)
+                }
+                detectedLangBadge = resolvedSourceCode.uppercase()
+                val translator = getOrCreateMlKitTranslator(resolvedSourceCode, targetCode)
+                translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
+
+                patches = blocks.mapNotNull { block ->
+                    val translated = translator.translate(block.text).awaitResult().trim()
+                    if (translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
+                        null
+                    } else {
+                        InPlaceTextPatch(
+                            screenRect = block.screenRect,
+                            backgroundColor = block.sampledBgColor,
+                            textColor = block.contrastTextColor,
+                            originalText = block.text,
+                            translatedText = translated
+                        )
+                    }
+                }
+            }
+        }
+
+        val summary = if (patches.isNotEmpty()) {
+            TranslationRecord(
+                id = UUID.randomUUID().toString(),
+                originalText = patches.joinToString("\n") { it.originalText },
+                translatedText = patches.joinToString("\n") { it.translatedText },
+                detectedLang = detectedLangBadge,
+                targetLang = settings.targetLanguage.badge,
+                engineUsed = settings.provider.labelRu,
+                timestampMs = System.currentTimeMillis()
+            )
+        } else {
+            null
+        }
+
+        return InPlaceTranslationOutcome(patches = patches, summaryRecord = summary)
+    }
+
+    private suspend fun translateImageWithOpenAi(
         bitmap: Bitmap,
         settings: HudSettings,
         ocrHint: String?
     ): ScreenAnalysisOutcome {
-        val model = if (settings.engine == TranslationEngine.GEMINI_FLASH) {
-            geminiFlashModel
-        } else {
-            geminiLiteModel
+        val apiKey = requireKey(settings)
+        val modelName = settings.activeModel()
+        val endpoint = resolveEndpoint(settings)
+
+        val base64Image = withContext(Dispatchers.Default) {
+            val stream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
+            Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
         }
 
         val sourceInstruction = if (settings.sourceLanguage == SourceLanguage.AUTO) {
@@ -285,71 +557,320 @@ class TranslationEngineManager {
         } else {
             "The primary game text language is likely ${settings.sourceLanguage.labelRu} (${settings.sourceLanguage.code})."
         }
-
         val hintLine = if (!ocrHint.isNullOrBlank()) {
-            "\nLocal OCR pre-scan hint (may have minor errors, trust the image): \"$ocrHint\""
-        } else {
-            ""
-        }
+            "\nOCR hint (trust the image if OCR missed characters): \"$ocrHint\""
+        } else ""
 
-        val prompt = """
-            You are an expert real-time video game translator creating concise floating subtitles.
-            Analyze the game screen image. Focus on dialogue boxes, quest objectives, story narration, or important menu buttons.
-            Ignore tiny status numbers, FPS counters, clocks, battery icons, or decorative watermarks.
+        val systemPrompt = """
+            You are an expert video game localizer creating concise floating subtitles.
+            Read the game screenshot and translate meaningful dialogue, quest descriptions, skill tooltips, or menu labels into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
+            Ignore pure numbers, FPS counters, clocks, or percentages.
             $sourceInstruction
-            Translate the meaningful game text naturally into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
-            If all readable text is already in ${settings.targetLanguage.code}, or there is no meaningful readable text, set hasGameText to false.
-            Keep translatedText clear, natural, and concise so the player can read it while playing.$hintLine
+            Respond ONLY with valid JSON:
+            {
+              "hasGameText": boolean,
+              "detectedLanguage": "two-letter ISO code like en, ja, ko, zh",
+              "originalText": "extracted source text",
+              "translatedText": "natural concise translation"
+            }
+            If all readable text is already in ${settings.targetLanguage.code} or no meaningful text exists, set hasGameText to false.$hintLine
         """.trimIndent()
 
-        try {
-            val response = withTimeout(45_000L) {
-                model.generateContent(
-                    content {
-                        image(bitmap)
-                        text(prompt)
-                    }
-                )
-            }
-            val rawJson = response.text
-                ?: throw IllegalStateException("Gemini вернул пустой ответ.")
-            val json = JSONObject(rawJson)
-            val hasText = json.optBoolean("hasGameText", false)
-            if (!hasText) return ScreenAnalysisOutcome.NoTextFound
-
-            val detectedLang = json.optString("detectedLanguage", settings.sourceLanguage.code)
-                .lowercase()
-                .ifBlank { settings.sourceLanguage.code }
-            val originalText = json.optString("originalText", "").trim()
-            val translatedText = json.optString("translatedText", "").trim()
-
-            if (translatedText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
-            if (detectedLang == settings.targetLanguage.code &&
-                originalText.equals(translatedText, ignoreCase = true)
-            ) {
-                return ScreenAnalysisOutcome.SameLanguageSkipped
-            }
-
-            return ScreenAnalysisOutcome.Translated(
-                TranslationRecord(
-                    id = UUID.randomUUID().toString(),
-                    originalText = originalText.ifBlank { ocrHint.orEmpty() },
-                    translatedText = translatedText,
-                    detectedLang = detectedLang.uppercase(),
-                    targetLang = settings.targetLanguage.badge,
-                    engineUsed = settings.engine.labelRu,
-                    timestampMs = System.currentTimeMillis()
-                )
+        val payload = JSONObject().apply {
+            put("model", modelName)
+            put("temperature", 0.2)
+            put("response_format", JSONObject().put("type", "json_object"))
+            put(
+                "messages",
+                JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    put(
+                        JSONObject().put("role", "user").put(
+                            "content",
+                            JSONArray().apply {
+                                put(
+                                    JSONObject().put("type", "text")
+                                        .put("text", "Translate the game text shown on this screen.")
+                                )
+                                put(
+                                    JSONObject().put("type", "image_url").put(
+                                        "image_url",
+                                        JSONObject()
+                                            .put("url", "data:image/jpeg;base64,$base64Image")
+                                            .put("detail", "auto")
+                                    )
+                                )
+                            }
+                        )
+                    )
+                }
             )
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini translation timed out", e)
-            throw IllegalStateException("Превышено время ожидания ответа Gemini (45с).", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Gemini translation failed", e)
-            throw e
         }
+
+        val jsonString = extractCleanJson(executeChatRequest(endpoint, apiKey, payload, settings.provider))
+        val json = JSONObject(jsonString)
+        if (!json.optBoolean("hasGameText", false)) return ScreenAnalysisOutcome.NoTextFound
+
+        val detectedLang = json.optString("detectedLanguage", settings.sourceLanguage.code)
+            .lowercase()
+            .ifBlank { settings.sourceLanguage.code }
+        val originalText = json.optString("originalText", "").trim()
+        val translatedText = json.optString("translatedText", "").trim()
+
+        if (translatedText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+        if (detectedLang == settings.targetLanguage.code &&
+            originalText.equals(translatedText, ignoreCase = true)
+        ) {
+            return ScreenAnalysisOutcome.SameLanguageSkipped
+        }
+
+        return ScreenAnalysisOutcome.Translated(
+            TranslationRecord(
+                id = UUID.randomUUID().toString(),
+                originalText = originalText.ifBlank { ocrHint.orEmpty() },
+                translatedText = translatedText,
+                detectedLang = detectedLang.uppercase(),
+                targetLang = settings.targetLanguage.badge,
+                engineUsed = settings.provider.labelRu,
+                timestampMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private suspend fun translateTextViaOpenAiCompatible(
+        rawText: String,
+        settings: HudSettings
+    ): ScreenAnalysisOutcome {
+        val apiKey = requireKey(settings)
+        val modelName = settings.activeModel()
+        val endpoint = resolveEndpoint(settings)
+
+        val systemPrompt = """
+            You are a video game translator. Translate the extracted game screen text into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
+            Keep the translation concise and natural.
+            Respond ONLY with valid JSON (no markdown fences):
+            {
+              "hasGameText": boolean,
+              "detectedLanguage": "two-letter ISO code",
+              "translatedText": "translated string"
+            }
+            If the text is already in ${settings.targetLanguage.code}, set hasGameText to false.
+        """.trimIndent()
+
+        val payload = JSONObject().apply {
+            put("model", modelName)
+            put("temperature", 0.2)
+            put(
+                "messages",
+                JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    put(JSONObject().put("role", "user").put("content", rawText))
+                }
+            )
+        }
+
+        val jsonString = extractCleanJson(executeChatRequest(endpoint, apiKey, payload, settings.provider))
+        val json = JSONObject(jsonString)
+        if (!json.optBoolean("hasGameText", true)) return ScreenAnalysisOutcome.NoTextFound
+
+        val detectedLang = json.optString("detectedLanguage", settings.sourceLanguage.code)
+            .lowercase()
+            .ifBlank { settings.sourceLanguage.code }
+        val translatedText = json.optString("translatedText", "").trim()
+        if (translatedText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
+        if (detectedLang == settings.targetLanguage.code &&
+            rawText.equals(translatedText, ignoreCase = true)
+        ) {
+            return ScreenAnalysisOutcome.SameLanguageSkipped
+        }
+
+        return ScreenAnalysisOutcome.Translated(
+            TranslationRecord(
+                id = UUID.randomUUID().toString(),
+                originalText = rawText,
+                translatedText = translatedText,
+                detectedLang = detectedLang.uppercase(),
+                targetLang = settings.targetLanguage.badge,
+                engineUsed = settings.provider.labelRu,
+                timestampMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private suspend fun translateBlockBatchWithOpenAiCompatible(
+        blocks: List<RecognizedBlock>,
+        settings: HudSettings
+    ): Pair<String, Map<Int, String>> {
+        val apiKey = requireKey(settings)
+        val modelName = settings.activeModel()
+        val endpoint = resolveEndpoint(settings)
+
+        val itemsArray = JSONArray()
+        blocks.forEachIndexed { idx, block ->
+            itemsArray.put(
+                JSONObject()
+                    .put("id", idx)
+                    .put("text", block.text)
+            )
+        }
+
+        val systemPrompt = """
+            You are a real-time video game UI and dialogue translator.
+            Translate each item into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
+            Keep translations SHORT and concise so they fit nicely inside the original UI bounds.
+            If an item is already in ${settings.targetLanguage.code}, keep it unchanged.
+            Respond ONLY with valid JSON (no markdown fences):
+            {
+              "detectedLanguage": "two-letter ISO code like en, ja, ko",
+              "items": [
+                { "id": 0, "translated": "..." }
+              ]
+            }
+        """.trimIndent()
+
+        val payload = JSONObject().apply {
+            put("model", modelName)
+            put("temperature", 0.15)
+            if (settings.provider == TranslationProvider.OPENAI || settings.provider == TranslationProvider.GROQ) {
+                put("response_format", JSONObject().put("type", "json_object"))
+            }
+            put(
+                "messages",
+                JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    put(
+                        JSONObject().put("role", "user")
+                            .put("content", "Translate these game text blocks:\n$itemsArray")
+                    )
+                }
+            )
+        }
+
+        val rawContent = extractCleanJson(executeChatRequest(endpoint, apiKey, payload, settings.provider))
+        val json = JSONObject(rawContent)
+        val detected = json.optString("detectedLanguage", settings.sourceLanguage.code)
+            .uppercase()
+            .ifBlank { settings.sourceLanguage.badge }
+
+        val resultMap = mutableMapOf<Int, String>()
+        val items = json.optJSONArray("items") ?: JSONArray()
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            val id = obj.optInt("id", -1)
+            val translated = obj.optString("translated", "").trim()
+            if (id >= 0 && translated.isNotBlank()) {
+                resultMap[id] = translated
+            }
+        }
+        return detected to resultMap
+    }
+
+    private suspend fun translateStringsWithDeepL(
+        texts: List<String>,
+        settings: HudSettings
+    ): Pair<String, List<String>> {
+        val apiKey = requireKey(settings)
+        val endpoint = resolveEndpoint(settings)
+
+        val payload = JSONObject().apply {
+            put("text", JSONArray(texts))
+            put("target_lang", settings.targetLanguage.deepLCode)
+            settings.sourceLanguage.deepLCode?.let { put("source_lang", it) }
+        }
+
+        return withContext(Dispatchers.IO) {
+            val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "DeepL-Auth-Key $apiKey")
+                .addHeader("Content-Type", "application/json")
+                .post(body)
+                .build()
+
+            try {
+                httpClient.newCall(request).execute().use { response ->
+                    val responseBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val detail = runCatching {
+                            JSONObject(responseBody).optString("message")
+                        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${response.code}"
+                        throw IOException("Ошибка DeepL: $detail")
+                    }
+                    val root = JSONObject(responseBody)
+                    val arr = root.optJSONArray("translations") ?: JSONArray()
+                    var detected = settings.sourceLanguage.badge
+                    val translatedList = (0 until arr.length()).map { idx ->
+                        val item = arr.getJSONObject(idx)
+                        if (idx == 0) {
+                            detected = item.optString("detected_source_language", detected)
+                        }
+                        item.optString("text", "")
+                    }
+                    detected to translatedList
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "DeepL request failed", e)
+                throw e
+            }
+        }
+    }
+
+    private suspend fun executeChatRequest(
+        endpoint: String,
+        apiKey: String,
+        payload: JSONObject,
+        provider: TranslationProvider
+    ): String {
+        return withContext(Dispatchers.IO) {
+            val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            val builder = Request.Builder()
+                .url(endpoint)
+                .addHeader("Content-Type", "application/json")
+                .post(body)
+            if (apiKey.isNotBlank()) {
+                builder.addHeader("Authorization", "Bearer $apiKey")
+            }
+            if (provider == TranslationProvider.OPENROUTER) {
+                builder.addHeader("X-Title", "LinguaHUD")
+            }
+
+            try {
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    val responseBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val errMsg = runCatching {
+                            JSONObject(responseBody).optJSONObject("error")?.optString("message")
+                        }.getOrNull()
+                        val detail = errMsg?.takeIf { it.isNotBlank() } ?: "HTTP ${response.code}"
+                        throw IOException("Ошибка ${provider.labelRu}: $detail")
+                    }
+                    val root = JSONObject(responseBody)
+                    val content = root.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        .orEmpty()
+                    if (content.isBlank()) {
+                        throw IllegalStateException("${provider.labelRu} вернул пустой ответ.")
+                    }
+                    content
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "API request failed for ${provider.id}", e)
+                throw e
+            }
+        }
+    }
+
+    private fun extractCleanJson(raw: String): String {
+        val trimmed = raw.trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        return if (start >= 0 && end > start) trimmed.substring(start, end + 1) else trimmed
     }
 
     private suspend fun translateWithMlKitOffline(
@@ -364,27 +885,13 @@ class TranslationEngineManager {
         }
         if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
 
-        val resolvedSourceCode = if (settings.sourceLanguage.mlkitTranslateCode != null) {
-            settings.sourceLanguage.mlkitTranslateCode
-        } else {
-            val detected = languageIdentifier.identifyLanguage(rawText).awaitResult()
-            if (detected == "und") TranslateLanguage.ENGLISH else TranslateLanguage.fromLanguageTag(detected) ?: TranslateLanguage.ENGLISH
-        }
-
+        val resolvedSourceCode = resolveMlKitSourceCode(rawText, settings.sourceLanguage)
         val targetCode = settings.targetLanguage.mlkitTranslateCode
         if (resolvedSourceCode == targetCode) {
             return ScreenAnalysisOutcome.SameLanguageSkipped
         }
 
-        val key = "${resolvedSourceCode}_$targetCode"
-        val translator = translatorCache.getOrPut(key) {
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(resolvedSourceCode)
-                .setTargetLanguage(targetCode)
-                .build()
-            Translation.getClient(options)
-        }
-
+        val translator = getOrCreateMlKitTranslator(resolvedSourceCode, targetCode)
         val conditions = DownloadConditions.Builder().build()
         translator.downloadModelIfNeeded(conditions).awaitResult()
         val translated = translator.translate(rawText).awaitResult().trim()
@@ -398,10 +905,37 @@ class TranslationEngineManager {
                 translatedText = translated,
                 detectedLang = resolvedSourceCode.uppercase(),
                 targetLang = settings.targetLanguage.badge,
-                engineUsed = settings.engine.labelRu,
+                engineUsed = settings.provider.labelRu,
                 timestampMs = System.currentTimeMillis()
             )
         )
+    }
+
+    private suspend fun resolveMlKitSourceCode(rawText: String, sourceLang: SourceLanguage): String {
+        return if (sourceLang.mlkitTranslateCode != null) {
+            sourceLang.mlkitTranslateCode
+        } else {
+            val detected = languageIdentifier.identifyLanguage(rawText).awaitResult()
+            if (detected == "und") {
+                TranslateLanguage.ENGLISH
+            } else {
+                TranslateLanguage.fromLanguageTag(detected) ?: TranslateLanguage.ENGLISH
+            }
+        }
+    }
+
+    private fun getOrCreateMlKitTranslator(
+        sourceCode: String,
+        targetCode: String
+    ): com.google.mlkit.nl.translate.Translator {
+        val key = "${sourceCode}_$targetCode"
+        return translatorCache.getOrPut(key) {
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(sourceCode)
+                .setTargetLanguage(targetCode)
+                .build()
+            Translation.getClient(options)
+        }
     }
 
     suspend fun getDownloadedMlKitLanguageCodes(): Set<String> {

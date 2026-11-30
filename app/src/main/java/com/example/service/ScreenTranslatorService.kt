@@ -46,9 +46,12 @@ import com.example.data.LiveTranslatorHub
 import com.example.data.SettingsRepository
 import com.example.engine.ScreenAnalysisOutcome
 import com.example.engine.TranslationEngineManager
+import com.example.engine.ZoneCropResult
 import com.example.model.HudSettings
+import com.example.model.InPlaceTextPatch
+import com.example.model.OverlayDisplayMode
 import com.example.model.ServiceStatus
-import com.example.model.TranslationEngine
+import com.example.model.TranslationProvider
 import com.example.model.TranslationRecord
 import kotlin.math.abs
 import kotlin.math.max
@@ -115,6 +118,7 @@ class ScreenTranslatorService : Service() {
 
     private var currentSettings = HudSettings()
     private var isPaused = false
+    private var forceRescanRequested = false
     private var screenWidth = 1080
     private var screenHeight = 1920
     private var screenDensity = DisplayMetrics.DENSITY_HIGH
@@ -124,9 +128,9 @@ class ScreenTranslatorService : Service() {
     private var scanJob: Job? = null
     private var settingsJob: Job? = null
 
-    // Floating HUD Overlay views
-    private var overlayRoot: LinearLayout? = null
-    private var overlayLayoutParams: WindowManager.LayoutParams? = null
+    // Mode 1: Floating Card HUD views
+    private var floatingCardRoot: LinearLayout? = null
+    private var floatingCardParams: WindowManager.LayoutParams? = null
     private var statusDotView: View? = null
     private var badgeTextView: TextView? = null
     private var pauseButtonView: ImageButton? = null
@@ -134,6 +138,15 @@ class ScreenTranslatorService : Service() {
     private var translatedTextView: TextView? = null
     private var errorTextView: TextView? = null
     private var cardBackground: GradientDrawable? = null
+
+    // Mode 2: In-Place Text Replacement layer + Mini Control Pill
+    private var inPlaceOverlayView: InPlaceOverlayView? = null
+    private var inPlaceOverlayParams: WindowManager.LayoutParams? = null
+    private var miniPillRoot: LinearLayout? = null
+    private var miniPillParams: WindowManager.LayoutParams? = null
+    private var miniDotView: View? = null
+    private var miniPauseBtn: ImageButton? = null
+    private var activePatchRects: List<Rect> = emptyList()
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -150,7 +163,12 @@ class ScreenTranslatorService : Service() {
 
         settingsJob = serviceScope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
+                val modeChanged = settings.overlayDisplayMode != currentSettings.overlayDisplayMode
                 currentSettings = settings
+                if (mediaProjection != null && modeChanged) {
+                    switchOverlayMode(settings.overlayDisplayMode)
+                    forceRescanRequested = true
+                }
                 applyHudStyling(settings)
             }
         }
@@ -208,6 +226,7 @@ class ScreenTranslatorService : Service() {
         if (mediaProjection != null) {
             mainHandler.post {
                 recreateVirtualDisplayForCurrentScreen()
+                forceRescanRequested = true
             }
         }
     }
@@ -250,11 +269,21 @@ class ScreenTranslatorService : Service() {
 
         updateScreenDimensions()
         createVirtualDisplay()
-        showFloatingOverlay()
+        switchOverlayMode(currentSettings.overlayDisplayMode)
 
         isPaused = false
+        forceRescanRequested = true
         updateRunningState(isTranslating = false)
         startAutoScanLoop()
+    }
+
+    private fun switchOverlayMode(mode: OverlayDisplayMode) {
+        removeFloatingCard()
+        removeInPlaceOverlay()
+        when (mode) {
+            OverlayDisplayMode.FLOATING_CARD -> showFloatingCardOverlay()
+            OverlayDisplayMode.IN_PLACE_REPLACE -> showInPlaceReplacementOverlays()
+        }
     }
 
     private fun updateScreenDimensions() {
@@ -299,13 +328,20 @@ class ScreenTranslatorService : Service() {
         virtualDisplay?.release()
         imageReader?.close()
         createVirtualDisplay()
-        // Keep overlay within bounds after orientation flip
-        val params = overlayLayoutParams
-        val root = overlayRoot
-        if (params != null && root != null) {
-            params.x = params.x.coerceIn(0, (screenWidth - 120).coerceAtLeast(0))
-            params.y = params.y.coerceIn(0, (screenHeight - 160).coerceAtLeast(0))
-            runCatching { windowManager?.updateViewLayout(root, params) }
+
+        floatingCardParams?.let { params ->
+            floatingCardRoot?.let { root ->
+                params.x = params.x.coerceIn(0, (screenWidth - 120).coerceAtLeast(0))
+                params.y = params.y.coerceIn(0, (screenHeight - 160).coerceAtLeast(0))
+                runCatching { windowManager?.updateViewLayout(root, params) }
+            }
+        }
+        miniPillParams?.let { params ->
+            miniPillRoot?.let { root ->
+                params.x = params.x.coerceIn(0, (screenWidth - 120).coerceAtLeast(0))
+                params.y = params.y.coerceIn(0, (screenHeight - 80).coerceAtLeast(0))
+                runCatching { windowManager?.updateViewLayout(root, params) }
+            }
         }
     }
 
@@ -323,127 +359,294 @@ class ScreenTranslatorService : Service() {
                     continue
                 }
 
-                val capturedBitmap = captureLatestBitmap()
-                if (capturedBitmap == null) {
-                    delay(interval)
-                    continue
-                }
+                val settingsSnapshot = currentSettings
+                val forced = forceRescanRequested
+                forceRescanRequested = false
 
-                var zoneBitmap: Bitmap? = null
-                try {
-                    val overlayRect = getOverlayScreenRect()
-                    val settingsSnapshot = currentSettings
-
-                    zoneBitmap = withContext(Dispatchers.Default) {
-                        engineManager.prepareFrameForZone(
-                            fullScreenBitmap = capturedBitmap,
-                            zone = settingsSnapshot.captureZone,
-                            overlayScreenRect = overlayRect,
-                            screenWidth = screenWidth,
-                            screenHeight = screenHeight
-                        )
-                    }
-                    capturedBitmap.recycle()
-
-                    val sig = withContext(Dispatchers.Default) {
-                        engineManager.computeLuminanceSignature(zoneBitmap)
-                    }
-
-                    // 1. Visual check: if screen hasn't changed visually at all, skip OCR
-                    if (!engineManager.isVisuallyDifferent(lastVisualSig, sig)) {
-                        delay(interval)
-                        continue
-                    }
-
-                    // 2. Brief settle delay so game typewriter text finishes rendering
-                    delay(280L)
-                    val settledBitmap = captureLatestBitmap()
-                    if (settledBitmap != null) {
-                        val settledZone = withContext(Dispatchers.Default) {
-                            engineManager.prepareFrameForZone(
-                                fullScreenBitmap = settledBitmap,
-                                zone = settingsSnapshot.captureZone,
-                                overlayScreenRect = getOverlayScreenRect(),
-                                screenWidth = screenWidth,
-                                screenHeight = screenHeight
-                            )
-                        }
-                        settledBitmap.recycle()
-                        zoneBitmap.recycle()
-                        zoneBitmap = settledZone
-                        lastVisualSig = withContext(Dispatchers.Default) {
-                            engineManager.computeLuminanceSignature(zoneBitmap)
-                        }
+                if (settingsSnapshot.overlayDisplayMode == OverlayDisplayMode.IN_PLACE_REPLACE) {
+                    val outcome = runInPlaceCycle(
+                        settingsSnapshot = settingsSnapshot,
+                        lastVisualSig = lastVisualSig,
+                        lastSeenRawText = lastSeenRawText,
+                        forceCapture = forced
+                    )
+                    if (outcome.error != null) {
+                        consecutiveErrors++
+                        updateRunningState(isTranslating = false, customMsg = outcome.error)
+                        delay(minOf(5000L, 1200L * consecutiveErrors))
                     } else {
-                        lastVisualSig = sig
+                        consecutiveErrors = 0
+                        if (outcome.newVisualSig != null) lastVisualSig = outcome.newVisualSig
+                        if (outcome.newRawText != null) lastSeenRawText = outcome.newRawText
+                        updateRunningState(isTranslating = false)
+                        updateOverlayDot(isTranslating = false)
                     }
-
-                    // 3. Fast local OCR check: ignore moving 3D game backgrounds if text hasn't changed!
-                    val localText = engineManager.recognizeLocalText(
-                        zoneBitmap,
-                        settingsSnapshot.sourceLanguage.script
+                } else {
+                    val outcome = runFloatingCardCycle(
+                        settingsSnapshot = settingsSnapshot,
+                        lastVisualSig = lastVisualSig,
+                        lastSeenRawText = lastSeenRawText,
+                        forceCapture = forced
                     )
-
-                    val shouldTranslate = when {
-                        localText.isNotBlank() ->
-                            engineManager.isTextSignificantlyDifferent(lastSeenRawText, localText)
-                        settingsSnapshot.engine != TranslationEngine.OFFLINE_MLKIT ->
-                            // If stylized font wasn't caught by Latin/CJK OCR but visual changed strongly,
-                            // allow occasional Gemini check only on strong visual delta
-                            engineManager.isVisuallyDifferent(lastVisualSig, sig, minMeanDelta = 14f)
-                        else -> false
+                    if (outcome.error != null) {
+                        consecutiveErrors++
+                        showErrorInFloatingCard(outcome.error)
+                        updateRunningState(isTranslating = false, customMsg = outcome.error)
+                        delay(minOf(5000L, 1200L * consecutiveErrors))
+                    } else {
+                        consecutiveErrors = 0
+                        if (outcome.newVisualSig != null) lastVisualSig = outcome.newVisualSig
+                        if (outcome.newRawText != null) lastSeenRawText = outcome.newRawText
+                        updateRunningState(isTranslating = false)
+                        updateOverlayDot(isTranslating = false)
                     }
-
-                    if (!shouldTranslate) {
-                        delay(interval)
-                        continue
-                    }
-
-                    updateRunningState(isTranslating = true)
-                    updateOverlayDot(isTranslating = true)
-
-                    val outcome = engineManager.translateBitmap(
-                        bitmap = zoneBitmap,
-                        settings = settingsSnapshot,
-                        ocrHint = localText.takeIf { it.isNotBlank() }
-                    )
-
-                    consecutiveErrors = 0
-                    when (outcome) {
-                        is ScreenAnalysisOutcome.Translated -> {
-                            lastSeenRawText = outcome.record.originalText.ifBlank { localText }
-                            LiveTranslatorHub.pushTranslation(outcome.record)
-                            settingsRepository.saveHistory(LiveTranslatorHub.history.value)
-                            showTranslationInOverlay(outcome.record)
-                        }
-                        ScreenAnalysisOutcome.NoTextFound -> {
-                            if (localText.isNotBlank()) {
-                                lastSeenRawText = localText
-                            }
-                        }
-                        ScreenAnalysisOutcome.SameLanguageSkipped -> {
-                            lastSeenRawText = localText
-                        }
-                    }
-                    updateRunningState(isTranslating = false)
-                    updateOverlayDot(isTranslating = false)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    consecutiveErrors++
-                    Log.e(TAG, "Auto-translation cycle error", e)
-                    val msg = e.localizedMessage ?: "Ошибка распознавания или перевода"
-                    showErrorInOverlay(msg)
-                    updateRunningState(isTranslating = false, customMsg = msg)
-                    // Back off gently if repeated network errors occur
-                    delay(minOf(5000L, 1200L * consecutiveErrors))
-                } finally {
-                    zoneBitmap?.let { if (!it.isRecycled) it.recycle() }
-                    if (!capturedBitmap.isRecycled) capturedBitmap.recycle()
                 }
 
                 delay(interval)
             }
+        }
+    }
+
+    private data class CycleResult(
+        val newVisualSig: ByteArray? = null,
+        val newRawText: String? = null,
+        val error: String? = null
+    )
+
+    private suspend fun runFloatingCardCycle(
+        settingsSnapshot: HudSettings,
+        lastVisualSig: ByteArray?,
+        lastSeenRawText: String,
+        forceCapture: Boolean
+    ): CycleResult {
+        val capturedBitmap = captureLatestBitmap() ?: return CycleResult()
+        var cropResult: ZoneCropResult? = null
+        try {
+            val maskRects = listOfNotNull(getViewScreenRect(floatingCardRoot))
+            cropResult = withContext(Dispatchers.Default) {
+                engineManager.prepareFrameForZone(
+                    fullScreenBitmap = capturedBitmap,
+                    zone = settingsSnapshot.captureZone,
+                    overlayRectsInScreen = maskRects,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight
+                )
+            }
+            capturedBitmap.recycle()
+
+            val sig = withContext(Dispatchers.Default) {
+                engineManager.computeLuminanceSignature(cropResult.bitmap)
+            }
+
+            if (!forceCapture && !engineManager.isVisuallyDifferent(lastVisualSig, sig)) {
+                return CycleResult()
+            }
+
+            // Short settle delay so typewriter text completes
+            delay(260L)
+            val settledBitmap = captureLatestBitmap()
+            if (settledBitmap != null) {
+                val settledCrop = withContext(Dispatchers.Default) {
+                    engineManager.prepareFrameForZone(
+                        fullScreenBitmap = settledBitmap,
+                        zone = settingsSnapshot.captureZone,
+                        overlayRectsInScreen = listOfNotNull(getViewScreenRect(floatingCardRoot)),
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight
+                    )
+                }
+                settledBitmap.recycle()
+                cropResult.bitmap.recycle()
+                cropResult = settledCrop
+            }
+            val finalSig = withContext(Dispatchers.Default) {
+                engineManager.computeLuminanceSignature(cropResult.bitmap)
+            }
+
+            val localText = engineManager.recognizeLocalText(
+                cropResult.bitmap,
+                settingsSnapshot.sourceLanguage.script
+            )
+
+            val shouldTranslate = when {
+                forceCapture -> true
+                localText.isNotBlank() ->
+                    engineManager.isTextSignificantlyDifferent(lastSeenRawText, localText)
+                settingsSnapshot.provider == TranslationProvider.OPENAI ->
+                    engineManager.isVisuallyDifferent(lastVisualSig, finalSig, minMeanDelta = 14f)
+                else -> false
+            }
+
+            if (!shouldTranslate) {
+                return CycleResult(newVisualSig = finalSig)
+            }
+
+            updateRunningState(isTranslating = true)
+            updateOverlayDot(isTranslating = true)
+
+            val outcome = engineManager.translateBitmap(
+                bitmap = cropResult.bitmap,
+                settings = settingsSnapshot,
+                ocrHint = localText.takeIf { it.isNotBlank() }
+            )
+
+            return when (outcome) {
+                is ScreenAnalysisOutcome.Translated -> {
+                    LiveTranslatorHub.pushTranslation(outcome.record)
+                    showTranslationInFloatingCard(outcome.record)
+                    CycleResult(
+                        newVisualSig = finalSig,
+                        newRawText = outcome.record.originalText.ifBlank { localText }
+                    )
+                }
+                ScreenAnalysisOutcome.NoTextFound -> {
+                    CycleResult(newVisualSig = finalSig, newRawText = localText.ifBlank { null })
+                }
+                ScreenAnalysisOutcome.SameLanguageSkipped -> {
+                    CycleResult(newVisualSig = finalSig, newRawText = localText)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Floating card translation cycle error", e)
+            return CycleResult(error = e.localizedMessage ?: "Ошибка перевода")
+        } finally {
+            cropResult?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            if (!capturedBitmap.isRecycled) capturedBitmap.recycle()
+        }
+    }
+
+    private suspend fun runInPlaceCycle(
+        settingsSnapshot: HudSettings,
+        lastVisualSig: ByteArray?,
+        lastSeenRawText: String,
+        forceCapture: Boolean
+    ): CycleResult {
+        val probeBitmap = captureLatestBitmap() ?: return CycleResult()
+        var probeCrop: ZoneCropResult? = null
+        var cleanCrop: ZoneCropResult? = null
+
+        try {
+            val maskRects = buildList {
+                getViewScreenRect(miniPillRoot)?.let { add(it) }
+                addAll(activePatchRects)
+            }
+            probeCrop = withContext(Dispatchers.Default) {
+                engineManager.prepareFrameForZone(
+                    fullScreenBitmap = probeBitmap,
+                    zone = settingsSnapshot.captureZone,
+                    overlayRectsInScreen = maskRects,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight
+                )
+            }
+            probeBitmap.recycle()
+
+            val probeSig = withContext(Dispatchers.Default) {
+                engineManager.computeLuminanceSignature(probeCrop.bitmap)
+            }
+            probeCrop.bitmap.recycle()
+            probeCrop = null
+
+            // Zero flicker when screen outside existing patches hasn't changed
+            if (!forceCapture && !engineManager.isVisuallyDifferent(lastVisualSig, probeSig)) {
+                return CycleResult()
+            }
+
+            // Settle briefly, then hide patches for ~90ms to read unobstructed original game text
+            delay(240L)
+            inPlaceOverlayView?.visibility = View.INVISIBLE
+            delay(95L)
+            val cleanBitmap = captureLatestBitmap()
+            inPlaceOverlayView?.visibility = View.VISIBLE
+
+            if (cleanBitmap == null) return CycleResult()
+
+            val pillOnly = listOfNotNull(getViewScreenRect(miniPillRoot))
+            cleanCrop = withContext(Dispatchers.Default) {
+                engineManager.prepareFrameForZone(
+                    fullScreenBitmap = cleanBitmap,
+                    zone = settingsSnapshot.captureZone,
+                    overlayRectsInScreen = pillOnly,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight
+                )
+            }
+            cleanBitmap.recycle()
+
+            val blocks = engineManager.recognizeTextBlocks(
+                bitmap = cleanCrop.bitmap,
+                script = settingsSnapshot.sourceLanguage.script,
+                cropTopPx = cleanCrop.cropTopPx,
+                fullBitmapWidth = cleanCrop.fullBitmapWidth,
+                fullBitmapHeight = cleanCrop.fullBitmapHeight,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight
+            )
+
+            // Recompute probe signature after obtaining fresh clean screen + current patches
+            val combinedRawText = blocks.joinToString("\n") { it.text }.trim()
+            if (combinedRawText.isBlank()) {
+                activePatchRects = emptyList()
+                inPlaceOverlayView?.clearPatches()
+                return CycleResult(newVisualSig = probeSig, newRawText = "")
+            }
+
+            if (!forceCapture && !engineManager.isTextSignificantlyDifferent(lastSeenRawText, combinedRawText)) {
+                return CycleResult(newVisualSig = probeSig)
+            }
+
+            updateRunningState(isTranslating = true)
+            updateOverlayDot(isTranslating = true)
+
+            val inPlaceOutcome = engineManager.translateInPlaceBlocks(
+                blocks = blocks,
+                settings = settingsSnapshot
+            )
+
+            activePatchRects = inPlaceOutcome.patches.map { it.screenRect }
+            inPlaceOverlayView?.setPatches(inPlaceOutcome.patches)
+            inPlaceOutcome.summaryRecord?.let { LiveTranslatorHub.pushTranslation(it) }
+
+            // Compute next probe signature masking newly placed patches so steady screen won't re-trigger
+            val postBitmap = captureLatestBitmap()
+            val nextProbeSig = if (postBitmap != null) {
+                val postMask = buildList {
+                    getViewScreenRect(miniPillRoot)?.let { add(it) }
+                    addAll(activePatchRects)
+                }
+                val postCrop = withContext(Dispatchers.Default) {
+                    engineManager.prepareFrameForZone(
+                        fullScreenBitmap = postBitmap,
+                        zone = settingsSnapshot.captureZone,
+                        overlayRectsInScreen = postMask,
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight
+                    )
+                }
+                postBitmap.recycle()
+                val sig = withContext(Dispatchers.Default) {
+                    engineManager.computeLuminanceSignature(postCrop.bitmap)
+                }
+                postCrop.bitmap.recycle()
+                sig
+            } else {
+                probeSig
+            }
+
+            return CycleResult(newVisualSig = nextProbeSig, newRawText = combinedRawText)
+        } catch (e: CancellationException) {
+            inPlaceOverlayView?.visibility = View.VISIBLE
+            throw e
+        } catch (e: Exception) {
+            inPlaceOverlayView?.visibility = View.VISIBLE
+            Log.e(TAG, "In-place translation cycle error", e)
+            return CycleResult(error = e.localizedMessage ?: "Ошибка перевода")
+        } finally {
+            probeCrop?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            cleanCrop?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            if (!probeBitmap.isRecycled) probeBitmap.recycle()
         }
     }
 
@@ -484,19 +687,28 @@ class ScreenTranslatorService : Service() {
         }
     }
 
-    private fun getOverlayScreenRect(): Rect? {
-        val view = overlayRoot ?: return null
-        if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0) return null
+    private fun getViewScreenRect(view: View?): Rect? {
+        if (view == null || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
+            return null
+        }
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
         return Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun showFloatingOverlay() {
-        if (overlayRoot != null) return
-        val wm = windowManager ?: return
+    private fun overlayWindowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showFloatingCardOverlay() {
+        if (floatingCardRoot != null) return
+        val wm = windowManager ?: return
         val density = resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density).roundToInt()
 
@@ -515,7 +727,6 @@ class ScreenTranslatorService : Service() {
         cardBackground = bgDrawable
         root.background = bgDrawable
 
-        // Top HUD Header Row
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -523,9 +734,7 @@ class ScreenTranslatorService : Service() {
 
         val dot = View(this).apply {
             val size = dp(9)
-            layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                marginEnd = dp(8)
-            }
+            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = dp(8) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#34D399"))
@@ -546,9 +755,7 @@ class ScreenTranslatorService : Service() {
 
         val pauseBtn = ImageButton(this).apply {
             val btnSize = dp(32)
-            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply {
-                marginEnd = dp(4)
-            }
+            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { marginEnd = dp(4) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.argb(40, 255, 255, 255))
@@ -575,9 +782,7 @@ class ScreenTranslatorService : Service() {
             setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
             setColorFilter(Color.parseColor("#FCA5A5"))
             contentDescription = "Остановить переводчик"
-            setOnClickListener {
-                stopTranslatorAndSelf()
-            }
+            setOnClickListener { stopTranslatorAndSelf() }
         }
 
         headerRow.addView(dot)
@@ -589,9 +794,7 @@ class ScreenTranslatorService : Service() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(4)
-            }
+            ).apply { topMargin = dp(4) }
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             visibility = View.GONE
@@ -604,9 +807,7 @@ class ScreenTranslatorService : Service() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(6)
-            }
+            ).apply { topMargin = dp(6) }
             text = "Автоперевод готов. Откройте игру — текст появится здесь сам."
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, currentSettings.hudFontSizeSp)
@@ -620,9 +821,7 @@ class ScreenTranslatorService : Service() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(4)
-            }
+            ).apply { topMargin = dp(4) }
             setTextColor(Color.parseColor("#FCA5A5"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             visibility = View.GONE
@@ -636,13 +835,6 @@ class ScreenTranslatorService : Service() {
         root.addView(transTv)
         root.addView(errTv)
 
-        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         if (currentSettings.ghostMode) {
@@ -653,7 +845,7 @@ class ScreenTranslatorService : Service() {
         val params = WindowManager.LayoutParams(
             maxCardWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            windowType,
+            overlayWindowType(),
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -662,13 +854,156 @@ class ScreenTranslatorService : Service() {
             y = dp(48)
         }
 
-        // Smooth dragging across the game screen
+        attachDragListener(root, params, wm)
+        floatingCardRoot = root
+        floatingCardParams = params
+        runCatching { wm.addView(root, params) }
+            .onFailure { Log.e(TAG, "Failed to attach floating overlay", it) }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showInPlaceReplacementOverlays() {
+        val wm = windowManager ?: return
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).roundToInt()
+
+        // 1. Full-screen pass-through canvas drawing translated patches directly over game text
+        val canvasView = InPlaceOverlayView(this).apply {
+            updateStyle(currentSettings.hudOpacity, currentSettings.hudFontSizeSp)
+        }
+        val fullParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        inPlaceOverlayView = canvasView
+        inPlaceOverlayParams = fullParams
+        runCatching { wm.addView(canvasView, fullParams) }
+            .onFailure { Log.e(TAG, "Failed to attach in-place canvas overlay", it) }
+
+        // 2. Compact draggable mini-pill for Refresh / Pause / Stop controls
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            elevation = dp(8).toFloat()
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(50).toFloat()
+                setColor(Color.argb(225, 15, 23, 42))
+                setStroke(dp(1), Color.argb(175, 56, 189, 248))
+            }
+        }
+
+        val dot = View(this).apply {
+            val size = dp(9)
+            layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = dp(6) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#34D399"))
+            }
+        }
+        miniDotView = dot
+
+        val refreshBtn = ImageButton(this).apply {
+            val btnSize = dp(30)
+            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { marginEnd = dp(4) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(40, 56, 189, 248))
+            }
+            setImageResource(android.R.drawable.ic_popup_sync)
+            setColorFilter(Color.parseColor("#7DD3FC"))
+            contentDescription = "Обновить перевод экрана"
+            setOnClickListener { forceRescanRequested = true }
+        }
+
+        val pauseBtn = ImageButton(this).apply {
+            val btnSize = dp(30)
+            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize).apply { marginEnd = dp(4) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(40, 255, 255, 255))
+            }
+            setImageResource(android.R.drawable.ic_media_pause)
+            setColorFilter(Color.parseColor("#F1F5F9"))
+            contentDescription = "Пауза автоперевода"
+            setOnClickListener {
+                isPaused = !isPaused
+                if (isPaused) {
+                    activePatchRects = emptyList()
+                    inPlaceOverlayView?.clearPatches()
+                } else {
+                    forceRescanRequested = true
+                }
+                updateRunningState(isTranslating = false)
+                updateOverlayForPauseState()
+                updateNotification()
+            }
+        }
+        miniPauseBtn = pauseBtn
+
+        val closeBtn = ImageButton(this).apply {
+            val btnSize = dp(30)
+            layoutParams = LinearLayout.LayoutParams(btnSize, btnSize)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(45, 248, 113, 113))
+            }
+            setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+            setColorFilter(Color.parseColor("#FCA5A5"))
+            contentDescription = "Остановить переводчик"
+            setOnClickListener { stopTranslatorAndSelf() }
+        }
+
+        pill.addView(dot)
+        pill.addView(refreshBtn)
+        pill.addView(pauseBtn)
+        pill.addView(closeBtn)
+
+        val pillParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(14)
+            y = dp(42)
+        }
+
+        attachDragListener(pill, pillParams, wm)
+        miniPillRoot = pill
+        miniPillParams = pillParams
+        runCatching { wm.addView(pill, pillParams) }
+            .onFailure { Log.e(TAG, "Failed to attach mini pill", it) }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragListener(
+        view: View,
+        params: WindowManager.LayoutParams,
+        wm: WindowManager
+    ) {
         var initialX = 0
         var initialY = 0
         var touchX = 0f
         var touchY = 0f
         var dragging = false
-        root.setOnTouchListener { _, event ->
+        view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
@@ -682,20 +1017,15 @@ class ScreenTranslatorService : Service() {
                     val dx = (event.rawX - touchX).roundToInt()
                     val dy = (event.rawY - touchY).roundToInt()
                     if (abs(dx) > 6 || abs(dy) > 6) dragging = true
-                    params.x = (initialX + dx).coerceIn(0, (screenWidth - root.width).coerceAtLeast(0))
-                    params.y = (initialY + dy).coerceIn(0, (screenHeight - root.height).coerceAtLeast(0))
-                    runCatching { wm.updateViewLayout(root, params) }
+                    params.x = (initialX + dx).coerceIn(0, (screenWidth - view.width).coerceAtLeast(0))
+                    params.y = (initialY + dy).coerceIn(0, (screenHeight - view.height).coerceAtLeast(0))
+                    runCatching { wm.updateViewLayout(view, params) }
                     true
                 }
                 MotionEvent.ACTION_UP -> dragging
                 else -> false
             }
         }
-
-        overlayRoot = root
-        overlayLayoutParams = params
-        runCatching { wm.addView(root, params) }
-            .onFailure { Log.e(TAG, "Failed to attach floating overlay", it) }
     }
 
     private fun applyHudStyling(settings: HudSettings) {
@@ -704,8 +1034,7 @@ class ScreenTranslatorService : Service() {
         translatedTextView?.setTextSize(TypedValue.COMPLEX_UNIT_SP, settings.hudFontSizeSp)
         badgeTextView?.text = "LINGUAHUD • ${settings.sourceLanguage.badge} → ${settings.targetLanguage.badge}"
 
-        val orig = originalTextView
-        if (orig != null) {
+        originalTextView?.let { orig ->
             orig.visibility = if (settings.showOriginalText && orig.text.isNotBlank()) {
                 View.VISIBLE
             } else {
@@ -713,8 +1042,8 @@ class ScreenTranslatorService : Service() {
             }
         }
 
-        val root = overlayRoot
-        val params = overlayLayoutParams
+        val root = floatingCardRoot
+        val params = floatingCardParams
         if (root != null && params != null && root.isAttachedToWindow) {
             var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -726,13 +1055,14 @@ class ScreenTranslatorService : Service() {
                 runCatching { windowManager?.updateViewLayout(root, params) }
             }
         }
+
+        inPlaceOverlayView?.updateStyle(settings.hudOpacity, settings.hudFontSizeSp)
     }
 
-    private fun showTranslationInOverlay(record: TranslationRecord) {
+    private fun showTranslationInFloatingCard(record: TranslationRecord) {
         errorTextView?.visibility = View.GONE
         translatedTextView?.text = record.translatedText
-        val orig = originalTextView
-        if (orig != null) {
+        originalTextView?.let { orig ->
             orig.text = record.originalText
             orig.visibility = if (currentSettings.showOriginalText && record.originalText.isNotBlank()) {
                 View.VISIBLE
@@ -743,7 +1073,7 @@ class ScreenTranslatorService : Service() {
         badgeTextView?.text = "LINGUAHUD • ${record.detectedLang} → ${record.targetLang}"
     }
 
-    private fun showErrorInOverlay(message: String) {
+    private fun showErrorInFloatingCard(message: String) {
         errorTextView?.apply {
             text = message
             visibility = View.VISIBLE
@@ -756,14 +1086,16 @@ class ScreenTranslatorService : Service() {
             isTranslating -> "#FBBF24"
             else -> "#34D399"
         }
-        (statusDotView?.background as? GradientDrawable)?.setColor(Color.parseColor(colorHex))
+        val parsed = Color.parseColor(colorHex)
+        (statusDotView?.background as? GradientDrawable)?.setColor(parsed)
+        (miniDotView?.background as? GradientDrawable)?.setColor(parsed)
     }
 
     private fun updateOverlayForPauseState() {
         updateOverlayDot(isTranslating = false)
-        pauseButtonView?.setImageResource(
-            if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
-        )
+        val iconRes = if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause
+        pauseButtonView?.setImageResource(iconRes)
+        miniPauseBtn?.setImageResource(iconRes)
         badgeTextView?.text = if (isPaused) {
             "ПАУЗА • ${currentSettings.sourceLanguage.badge} → ${currentSettings.targetLanguage.badge}"
         } else {
@@ -772,10 +1104,11 @@ class ScreenTranslatorService : Service() {
     }
 
     private fun updateRunningState(isTranslating: Boolean, customMsg: String? = null) {
+        val modeTag = currentSettings.overlayDisplayMode.labelRu
         val msg = customMsg ?: when {
             isPaused -> "Автоперевод на паузе"
-            isTranslating -> "Распознавание и перевод…"
-            else -> "Отслеживание экрана (${currentSettings.captureZone.labelRu})"
+            isTranslating -> "Перевод экрана…"
+            else -> "$modeTag (${currentSettings.captureZone.labelRu})"
         }
         LiveTranslatorHub.updateServiceStatus(
             ServiceStatus.Running(
@@ -813,14 +1146,12 @@ class ScreenTranslatorService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
         val pauseIntent = PendingIntent.getService(
             this,
             1,
             Intent(this, ScreenTranslatorService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-
         val stopIntent = PendingIntent.getService(
             this,
             2,
@@ -851,6 +1182,44 @@ class ScreenTranslatorService : Service() {
         stopSelf()
     }
 
+    private fun removeFloatingCard() {
+        floatingCardRoot?.let { view ->
+            if (view.isAttachedToWindow) {
+                runCatching { windowManager?.removeView(view) }
+            }
+        }
+        floatingCardRoot = null
+        floatingCardParams = null
+        statusDotView = null
+        badgeTextView = null
+        pauseButtonView = null
+        originalTextView = null
+        translatedTextView = null
+        errorTextView = null
+        cardBackground = null
+    }
+
+    private fun removeInPlaceOverlay() {
+        activePatchRects = emptyList()
+        inPlaceOverlayView?.let { view ->
+            if (view.isAttachedToWindow) {
+                runCatching { windowManager?.removeView(view) }
+            }
+        }
+        inPlaceOverlayView = null
+        inPlaceOverlayParams = null
+
+        miniPillRoot?.let { view ->
+            if (view.isAttachedToWindow) {
+                runCatching { windowManager?.removeView(view) }
+            }
+        }
+        miniPillRoot = null
+        miniPillParams = null
+        miniDotView = null
+        miniPauseBtn = null
+    }
+
     private fun cleanupCaptureOnly() {
         scanJob?.cancel()
         scanJob = null
@@ -865,12 +1234,7 @@ class ScreenTranslatorService : Service() {
 
     private fun cleanupResources() {
         cleanupCaptureOnly()
-        overlayRoot?.let { view ->
-            if (view.isAttachedToWindow) {
-                runCatching { windowManager?.removeView(view) }
-            }
-        }
-        overlayRoot = null
-        overlayLayoutParams = null
+        removeFloatingCard()
+        removeInPlaceOverlay()
     }
 }

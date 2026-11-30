@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ImageSearch
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
@@ -45,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -64,14 +66,16 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.CaptureZone
 import com.example.model.HudSettings
+import com.example.model.OverlayDisplayMode
 import com.example.model.ScreenshotTestState
 import com.example.model.ServiceStatus
 import com.example.model.SourceLanguage
 import com.example.model.TargetLanguage
-import com.example.model.TranslationEngine
+import com.example.model.TranslationProvider
 import com.example.model.TranslationRecord
 import com.example.ui.components.CaptureZoneSelectorCard
 import com.example.ui.components.LanguagePairCard
+import com.example.ui.components.OverlayModeSelectorCard
 import com.example.ui.components.SourceLanguageSheet
 import com.example.ui.components.TargetLanguageSheet
 
@@ -90,11 +94,13 @@ fun HomeScreen(
     onStopAutoTranslate: () -> Unit,
     onPickScreenshot: () -> Unit,
     onDismissScreenshotResult: () -> Unit,
+    onOverlayModeSelected: (OverlayDisplayMode) -> Unit,
     onSourceLanguageSelected: (SourceLanguage) -> Unit,
     onTargetLanguageSelected: (TargetLanguage) -> Unit,
     onSwapLanguages: () -> Unit,
     onZoneSelected: (CaptureZone) -> Unit,
-    onEngineSelected: (TranslationEngine) -> Unit,
+    onProviderSelected: (TranslationProvider) -> Unit,
+    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showSourceSheet by remember { mutableStateOf(false) }
@@ -128,6 +134,23 @@ fun HomeScreen(
                 )
             }
 
+            if (!settings.isProviderReady()) {
+                item {
+                    ProviderSetupNoticeCard(
+                        provider = settings.provider,
+                        onOpenSettings = onOpenSettings,
+                        onSwitchToOffline = { onProviderSelected(TranslationProvider.OFFLINE_MLKIT) }
+                    )
+                }
+            }
+
+            item {
+                OverlayModeSelectorCard(
+                    selectedMode = settings.overlayDisplayMode,
+                    onModeSelected = onOverlayModeSelected
+                )
+            }
+
             if (latestTranslation != null) {
                 item {
                     LiveLastTranslationCard(record = latestTranslation)
@@ -152,9 +175,10 @@ fun HomeScreen(
             }
 
             item {
-                EngineSelectionCard(
-                    selectedEngine = settings.engine,
-                    onEngineSelected = onEngineSelected
+                ProviderSelectionCard(
+                    settings = settings,
+                    onProviderSelected = onProviderSelected,
+                    onOpenSettings = onOpenSettings
                 )
             }
 
@@ -195,7 +219,7 @@ private fun HeroBannerCard(serviceStatus: ServiceStatus) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(168.dp)
+                .height(160.dp)
         ) {
             Image(
                 painter = painterResource(id = R.drawable.img_hero_translator),
@@ -230,7 +254,7 @@ private fun HeroBannerCard(serviceStatus: ServiceStatus) {
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Живые субтитры поверх игр — без нажатия кнопок",
+                        text = "Автоперевод игр: отдельным окном или прямо поверх текста",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -273,6 +297,73 @@ private fun StatusPill(serviceStatus: ServiceStatus) {
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
+        }
+    }
+}
+
+@Composable
+private fun ProviderSetupNoticeCard(
+    provider: TranslationProvider,
+    onOpenSettings: () -> Unit,
+    onSwitchToOffline: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f))
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Key,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (provider == TranslationProvider.CUSTOM_OPENAI) {
+                        "Укажите адрес сервера"
+                    } else {
+                        "Нужен ваш ключ для ${provider.labelRu}"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Каждый пользователь вводит свой API-ключ в Настройках — чужие ключи не вшиты в приложение. Или переключитесь на бесплатный офлайн-перевод без ключа.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("open_settings_notice_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Настроить ключ")
+                }
+                TextButton(
+                    onClick = onSwitchToOffline,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("switch_offline_notice_button")
+                ) {
+                    Text("Офлайн-режим")
+                }
+            }
         }
     }
 }
@@ -513,10 +604,19 @@ private fun LiveLastTranslationCard(record: TranslationRecord) {
 }
 
 @Composable
-private fun EngineSelectionCard(
-    selectedEngine: TranslationEngine,
-    onEngineSelected: (TranslationEngine) -> Unit
+private fun ProviderSelectionCard(
+    settings: HudSettings,
+    onProviderSelected: (TranslationProvider) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
+    val selectedProvider = settings.provider
+    val ready = settings.isProviderReady()
+    val badgeText = when {
+        selectedProvider == TranslationProvider.OFFLINE_MLKIT -> "Без ключа"
+        ready -> "Ключ готов"
+        else -> "Нужен ключ"
+    }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -533,41 +633,90 @@ private fun EngineSelectionCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Режим перевода (Бесплатно)",
+                    text = "Сервис перевода",
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
                 )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (ready) {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
+                    } else {
+                        MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)
+                    }
+                ) {
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (ready) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.secondary
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(8.dp))
-            TranslationEngine.entries.forEach { engine ->
-                val isSelected = engine == selectedEngine
+            TranslationProvider.entries.forEach { provider ->
+                val isSelected = provider == selectedProvider
+                val hasKeyForProvider = !settings.apiKeys[provider.id].isNullOrBlank()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable { onEngineSelected(engine) }
+                        .clickable { onProviderSelected(provider) }
                         .padding(vertical = 8.dp, horizontal = 4.dp)
-                        .testTag("engine_${engine.id}_row"),
+                        .testTag("provider_${provider.id}_row"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     RadioButton(
                         selected = isSelected,
-                        onClick = { onEngineSelected(engine) }
+                        onClick = { onProviderSelected(provider) }
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = provider.labelRu,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (provider.requiresApiKey && hasKeyForProvider) {
+                                Text(
+                                    text = "ключ задан",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                        }
                         Text(
-                            text = engine.labelRu,
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = engine.subtitleRu,
+                            text = provider.subtitleRu,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("open_provider_settings_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Key,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Настроить свои API-ключи и модели")
             }
         }
     }

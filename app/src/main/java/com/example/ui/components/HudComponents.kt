@@ -22,7 +22,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Card
@@ -51,8 +53,105 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.CaptureZone
 import com.example.model.HudSettings
+import com.example.model.OverlayDisplayMode
 import com.example.model.SourceLanguage
 import com.example.model.TargetLanguage
+
+@Composable
+fun OverlayModeSelectorCard(
+    selectedMode: OverlayDisplayMode,
+    onModeSelected: (OverlayDisplayMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = "Как показывать перевод",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OverlayDisplayMode.entries.forEach { mode ->
+                    val isSelected = mode == selectedMode
+                    val borderColor by animateColorAsState(
+                        targetValue = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                        },
+                        label = "overlayModeBorder"
+                    )
+                    val icon = if (mode == OverlayDisplayMode.FLOATING_CARD) {
+                        Icons.Rounded.PictureInPictureAlt
+                    } else {
+                        Icons.Rounded.AutoFixHigh
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onModeSelected(mode) }
+                            .testTag("overlay_mode_${mode.id}"),
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                        },
+                        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = null,
+                                    tint = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.weight(1f))
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Выбрано",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = mode.labelRu,
+                                style = MaterialTheme.typography.titleMedium.copy(fontSize = 14.sp),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = mode.descriptionRu,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun LanguagePairCard(
@@ -316,7 +415,7 @@ fun LiveHudPreviewCard(
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "Предпросмотр плавающего HUD",
+                text = "Предпросмотр режима: ${settings.overlayDisplayMode.labelRu}",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -336,49 +435,85 @@ fun LiveHudPreviewCard(
                     )
                     .padding(14.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.background.copy(alpha = settings.hudOpacity),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.tertiary)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                if (settings.overlayDisplayMode == OverlayDisplayMode.FLOATING_CARD) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = settings.hudOpacity),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.tertiary)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "LINGUAHUD • ${settings.sourceLanguage.badge} → ${settings.targetLanguage.badge}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (settings.showOriginalText) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Auto Taps: 2/s • Crit Chance",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "LINGUAHUD • ${settings.sourceLanguage.badge} → ${settings.targetLanguage.badge}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                                text = "Авто-нажатия: 2/сек • Шанс крита",
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = settings.hudFontSizeSp.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    lineHeight = (settings.hudFontSizeSp + 5f).sp
+                                ),
+                                color = MaterialTheme.colorScheme.onBackground
                             )
                         }
-                        if (settings.showOriginalText) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Quest updated: Enter the Shadow Sanctum.",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    }
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            InPlaceMockBadge(text = "Буры", opacity = settings.hudOpacity)
+                            InPlaceMockBadge(text = "Шанс крита", opacity = settings.hudOpacity)
+                            InPlaceMockBadge(text = "Сброс", opacity = settings.hudOpacity)
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Задание обновлено: войдите в Святилище Теней.",
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = settings.hudFontSizeSp.sp,
-                                fontWeight = FontWeight.Medium,
-                                lineHeight = (settings.hudFontSizeSp + 5f).sp
-                            ),
-                            color = MaterialTheme.colorScheme.onBackground
+                        InPlaceMockBadge(
+                            text = "Авто-нажатия: 2/сек. Каждое нажатие наносит 1% урона.",
+                            opacity = settings.hudOpacity
                         )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun InPlaceMockBadge(text: String, opacity: Float) {
+    Surface(
+        shape = RoundedCornerShape(7.dp),
+        color = MaterialTheme.colorScheme.background.copy(alpha = opacity.coerceAtLeast(0.84f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
     }
 }
 
@@ -413,7 +548,7 @@ fun SourceLanguageSheet(
                     ListItem(
                         headlineContent = { Text(lang.labelRu) },
                         supportingContent = if (lang == SourceLanguage.AUTO) {
-                            { Text("В Gemini распознаёт любой язык; в офлайн-режиме — латиницу") }
+                            { Text("В OpenAI распознаёт любой язык; в офлайн-режиме — латиницу") }
                         } else null,
                         leadingContent = {
                             Surface(
