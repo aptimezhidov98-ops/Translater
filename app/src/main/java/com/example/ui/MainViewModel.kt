@@ -189,8 +189,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 val localHint = engineManager.recognizeLocalText(
-                    cropResult.bitmap,
-                    currentSettings.sourceLanguage.script
+                    bitmap = cropResult.bitmap,
+                    script = currentSettings.sourceLanguage.script,
+                    targetLanguage = currentSettings.targetLanguage
                 ).takeIf { it.isNotBlank() }
 
                 val outcome = engineManager.translateBitmap(

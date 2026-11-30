@@ -86,8 +86,8 @@ class SettingsRepository(private val context: Context) {
             providerModels = modelsMap,
             customEndpointUrl = prefs[Keys.CUSTOM_ENDPOINT]
                 ?: TranslationProvider.CUSTOM_OPENAI.defaultEndpoint,
-            scanIntervalMs = prefs[Keys.SCAN_INTERVAL] ?: 1300L,
-            hudOpacity = (prefs[Keys.HUD_OPACITY] ?: 0.96f).coerceIn(0.70f, 1.0f),
+            scanIntervalMs = (prefs[Keys.SCAN_INTERVAL] ?: 800L).coerceIn(500L, 3000L),
+            hudOpacity = (prefs[Keys.HUD_OPACITY] ?: 1.0f).coerceIn(0.70f, 1.0f),
             hudFontSizeSp = prefs[Keys.HUD_FONT_SIZE] ?: 15f,
             showOriginalText = prefs[Keys.SHOW_ORIGINAL] ?: false,
             ghostMode = prefs[Keys.GHOST_MODE] ?: false
@@ -141,7 +141,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun updateScanInterval(intervalMs: Long) {
-        context.dataStore.edit { it[Keys.SCAN_INTERVAL] = intervalMs.coerceIn(700L, 4000L) }
+        context.dataStore.edit { it[Keys.SCAN_INTERVAL] = intervalMs.coerceIn(500L, 3000L) }
     }
 
     suspend fun updateHudOpacity(opacity: Float) {

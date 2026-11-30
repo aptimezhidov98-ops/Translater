@@ -164,10 +164,10 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Slider(
-                            value = settings.scanIntervalMs.toFloat(),
+                            value = settings.scanIntervalMs.toFloat().coerceIn(500f, 3000f),
                             onValueChange = { onScanIntervalChange(it.roundToInt().toLong()) },
-                            valueRange = 700f..3500f,
-                            steps = 13,
+                            valueRange = 500f..3000f,
+                            steps = 9,
                             modifier = Modifier.testTag("scan_interval_slider")
                         )
                     }

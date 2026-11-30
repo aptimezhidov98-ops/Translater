@@ -12,6 +12,7 @@ import com.example.model.HudSettings
 import com.example.model.InPlaceTextPatch
 import com.example.model.ScriptType
 import com.example.model.SourceLanguage
+import com.example.model.TargetLanguage
 import com.example.model.TranslationProvider
 import com.example.model.TranslationRecord
 import com.google.android.gms.tasks.Task
@@ -50,6 +51,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val TAG = "TranslationEngineMgr"
+private val WORD_PATTERN = Regex("\\p{L}{2,}")
 
 suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
     addOnSuccessListener { result ->
@@ -80,6 +82,11 @@ data class RecognizedBlock(
     val screenRect: Rect,
     val sampledBgColor: Int,
     val contrastTextColor: Int
+)
+
+data class BlockStamp(
+    val screenRect: Rect,
+    val normalizedText: String
 )
 
 data class ZoneCropResult(
@@ -205,8 +212,8 @@ class TranslationEngineManager {
     }
 
     fun computeLuminanceSignature(bitmap: Bitmap): ByteArray {
-        val gridW = 40
-        val gridH = 24
+        val gridW = 48
+        val gridH = 32
         val scaled = Bitmap.createScaledBitmap(bitmap, gridW, gridH, false)
         val pixels = IntArray(gridW * gridH)
         scaled.getPixels(pixels, 0, gridW, 0, 0, gridW, gridH)
@@ -223,17 +230,53 @@ class TranslationEngineManager {
         return luma
     }
 
-    fun isVisuallyDifferent(sigA: ByteArray?, sigB: ByteArray?, minMeanDelta: Float = 5.5f): Boolean {
+    fun isVisuallyDifferent(sigA: ByteArray?, sigB: ByteArray?, minMeanDelta: Float = 2.0f): Boolean {
         if (sigA == null || sigB == null || sigA.size != sigB.size) return true
         var sum = 0L
         var changedCells = 0
         for (i in sigA.indices) {
             val diff = abs((sigA[i].toInt() and 0xFF) - (sigB[i].toInt() and 0xFF))
             sum += diff
-            if (diff > 18) changedCells++
+            if (diff > 14) changedCells++
         }
         val meanDelta = sum.toFloat() / sigA.size.toFloat()
-        return meanDelta >= minMeanDelta || changedCells >= (sigA.size * 0.08f)
+        return meanDelta >= minMeanDelta || changedCells >= max(14, (sigA.size * 0.012f).roundToInt())
+    }
+
+    fun hasInPlaceBlocksChanged(
+        prevStamps: List<BlockStamp>,
+        currBlocks: List<RecognizedBlock>
+    ): Boolean {
+        if (prevStamps.size != currBlocks.size) return true
+        if (currBlocks.isEmpty()) return false
+
+        val matchedPrev = BooleanArray(prevStamps.size)
+        for (block in currBlocks) {
+            val normCurr = normalizeForComparison(block.text)
+            if (normCurr.isBlank()) continue
+            var foundMatch = false
+            for (i in prevStamps.indices) {
+                if (matchedPrev[i]) continue
+                val prev = prevStamps[i]
+                if (prev.normalizedText == normCurr && rectsAreClose(prev.screenRect, block.screenRect)) {
+                    matchedPrev[i] = true
+                    foundMatch = true
+                    break
+                }
+            }
+            if (!foundMatch) return true
+        }
+        return false
+    }
+
+    fun buildBlockStamps(blocks: List<RecognizedBlock>): List<BlockStamp> =
+        blocks.map { BlockStamp(Rect(it.screenRect), normalizeForComparison(it.text)) }
+
+    private fun rectsAreClose(a: Rect, b: Rect): Boolean {
+        return abs(a.centerX() - b.centerX()) <= 28 &&
+            abs(a.centerY() - b.centerY()) <= 28 &&
+            abs(a.width() - b.width()) <= 40 &&
+            abs(a.height() - b.height()) <= 32
     }
 
     fun isTextSignificantlyDifferent(prev: String, curr: String): Boolean {
@@ -263,7 +306,29 @@ class TranslationEngineManager {
             .trim()
     }
 
-    suspend fun recognizeLocalText(bitmap: Bitmap, script: ScriptType): String {
+    private fun hasMeaningfulWord(raw: String): Boolean {
+        return WORD_PATTERN.containsMatchIn(raw)
+    }
+
+    private fun isAlreadyTargetScript(raw: String, targetLanguage: TargetLanguage): Boolean {
+        return when (targetLanguage) {
+            TargetLanguage.RUSSIAN, TargetLanguage.UKRAINIAN -> {
+                val cyrillicCount = raw.count { it in '\u0400'..'\u04FF' }
+                val totalLetters = raw.count { it.isLetter() }
+                cyrillicCount > 0 && (cyrillicCount * 2 >= totalLetters || cyrillicCount >= 3)
+            }
+            TargetLanguage.ENGLISH,
+            TargetLanguage.SPANISH,
+            TargetLanguage.GERMAN,
+            TargetLanguage.FRENCH -> false
+        }
+    }
+
+    suspend fun recognizeLocalText(
+        bitmap: Bitmap,
+        script: ScriptType,
+        targetLanguage: TargetLanguage? = null
+    ): String {
         val blocks = recognizeTextBlocks(
             bitmap = bitmap,
             script = script,
@@ -271,7 +336,8 @@ class TranslationEngineManager {
             fullBitmapWidth = bitmap.width,
             fullBitmapHeight = bitmap.height,
             screenWidth = bitmap.width,
-            screenHeight = bitmap.height
+            screenHeight = bitmap.height,
+            targetLanguage = targetLanguage
         )
         return blocks.joinToString("\n") { it.text }.trim()
     }
@@ -283,7 +349,8 @@ class TranslationEngineManager {
         fullBitmapWidth: Int,
         fullBitmapHeight: Int,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        targetLanguage: TargetLanguage? = null
     ): List<RecognizedBlock> {
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         val recognizer = when (script) {
@@ -298,11 +365,20 @@ class TranslationEngineManager {
 
         return visionText.textBlocks.mapNotNull { block ->
             val raw = block.text.trim()
-            val box = block.boundingBox ?: return@mapNotNull null
-            if (raw.length < 2 || !raw.any { it.isLetter() }) return@mapNotNull null
+            val baseBox = block.boundingBox ?: return@mapNotNull null
+            if (raw.length < 2 || !hasMeaningfulWord(raw)) return@mapNotNull null
+            if (targetLanguage != null && isAlreadyTargetScript(raw, targetLanguage)) return@mapNotNull null
 
-            val padX = max(8, (box.height() * 0.12f).roundToInt()).coerceAtMost(22)
-            val padY = max(6, (box.height() * 0.15f).roundToInt()).coerceAtMost(18)
+            val box = Rect(baseBox)
+            for (line in block.lines) {
+                line.boundingBox?.let { box.union(it) }
+                for (element in line.elements) {
+                    element.boundingBox?.let { box.union(it) }
+                }
+            }
+
+            val padX = max(14, (box.height() * 0.42f).roundToInt()).coerceAtMost(38)
+            val padY = max(7, (box.height() * 0.22f).roundToInt()).coerceAtMost(22)
             val screenRect = Rect(
                 ((box.left - padX) * scaleX).roundToInt().coerceIn(0, screenWidth),
                 ((box.top + cropTopPx - padY) * scaleY).roundToInt().coerceIn(0, screenHeight),
@@ -377,7 +453,7 @@ class TranslationEngineManager {
             TranslationProvider.OFFLINE_MLKIT -> "Офлайн-режим готов к работе без ключа."
             TranslationProvider.DEEPL -> {
                 val res = translateStringsWithDeepL(listOf("New quest unlocked"), settings)
-                val sample = res.second.firstOrNull().orEmpty()
+                val sample = res.second.firstOrNull()?.second.orEmpty()
                 "Ключ DeepL работает! Пример: «$sample»"
             }
             TranslationProvider.OPENAI,
@@ -403,7 +479,7 @@ class TranslationEngineManager {
         settings: HudSettings,
         ocrHint: String? = null
     ): ScreenAnalysisOutcome {
-        val downscaled = downscaleForInference(bitmap, maxSide = 1080)
+        val downscaled = downscaleForInference(bitmap, maxSide = 1280)
         try {
             return when (settings.provider) {
                 TranslationProvider.OPENAI -> {
@@ -413,19 +489,22 @@ class TranslationEngineManager {
                 TranslationProvider.OPENROUTER,
                 TranslationProvider.CUSTOM_OPENAI -> {
                     val rawText = ocrHint?.takeIf { it.isNotBlank() }
-                        ?: recognizeLocalText(downscaled, settings.sourceLanguage.script)
+                        ?: recognizeLocalText(downscaled, settings.sourceLanguage.script, settings.targetLanguage)
                     if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
                     translateTextViaOpenAiCompatible(rawText, settings)
                 }
                 TranslationProvider.DEEPL -> {
                     val rawText = ocrHint?.takeIf { it.isNotBlank() }
-                        ?: recognizeLocalText(downscaled, settings.sourceLanguage.script)
+                        ?: recognizeLocalText(downscaled, settings.sourceLanguage.script, settings.targetLanguage)
                     if (rawText.isBlank()) return ScreenAnalysisOutcome.NoTextFound
                     val (detectedLang, list) = translateStringsWithDeepL(listOf(rawText), settings)
-                    val translated = list.firstOrNull()?.trim().orEmpty()
+                    val item = list.firstOrNull()
+                    val itemLang = item?.first ?: detectedLang
+                    val translated = item?.second?.trim().orEmpty()
                     if (translated.isBlank()) return ScreenAnalysisOutcome.NoTextFound
-                    if (detectedLang.equals(settings.targetLanguage.code, ignoreCase = true) &&
-                        translated.equals(rawText, ignoreCase = true)
+                    if (itemLang.equals(settings.targetLanguage.code, ignoreCase = true) ||
+                        (detectedLang.equals(settings.targetLanguage.code, ignoreCase = true) &&
+                            translated.equals(rawText, ignoreCase = true))
                     ) {
                         return ScreenAnalysisOutcome.SameLanguageSkipped
                     }
@@ -434,7 +513,7 @@ class TranslationEngineManager {
                             id = UUID.randomUUID().toString(),
                             originalText = rawText,
                             translatedText = translated,
-                            detectedLang = detectedLang.uppercase(),
+                            detectedLang = itemLang.uppercase(),
                             targetLang = settings.targetLanguage.badge,
                             engineUsed = settings.provider.labelRu,
                             timestampMs = System.currentTimeMillis()
@@ -491,8 +570,12 @@ class TranslationEngineManager {
                 )
                 detectedLangBadge = detected.uppercase()
                 patches = blocks.mapIndexedNotNull { index, block ->
-                    val translated = translations.getOrNull(index)?.trim().orEmpty()
-                    if (translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
+                    val item = translations.getOrNull(index)
+                    val itemLang = item?.first.orEmpty()
+                    val translated = item?.second?.trim().orEmpty()
+                    val isAlreadyTarget = itemLang.equals(settings.targetLanguage.code, ignoreCase = true) ||
+                        itemLang.equals(settings.targetLanguage.deepLCode, ignoreCase = true)
+                    if (isAlreadyTarget || translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
                         null
                     } else {
                         InPlaceTextPatch(
@@ -517,17 +600,26 @@ class TranslationEngineManager {
                 translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
 
                 patches = blocks.mapNotNull { block ->
-                    val translated = translator.translate(block.text).awaitResult().trim()
-                    if (translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
+                    val blockLang = if (block.text.length >= 4) {
+                        languageIdentifier.identifyLanguage(block.text).awaitResult()
+                    } else {
+                        "und"
+                    }
+                    if (blockLang.equals(settings.targetLanguage.code, ignoreCase = true)) {
                         null
                     } else {
-                        InPlaceTextPatch(
-                            screenRect = block.screenRect,
-                            backgroundColor = block.sampledBgColor,
-                            textColor = block.contrastTextColor,
-                            originalText = block.text,
-                            translatedText = translated
-                        )
+                        val translated = translator.translate(block.text).awaitResult().trim()
+                        if (translated.isBlank() || translated.equals(block.text, ignoreCase = true)) {
+                            null
+                        } else {
+                            InPlaceTextPatch(
+                                screenRect = block.screenRect,
+                                backgroundColor = block.sampledBgColor,
+                                textColor = block.contrastTextColor,
+                                originalText = block.text,
+                                translatedText = translated
+                            )
+                        }
                     }
                 }
             }
@@ -577,6 +669,7 @@ class TranslationEngineManager {
         val systemPrompt = """
             You are an expert video game localizer creating concise floating subtitles.
             Read the game screenshot and translate meaningful dialogue, quest descriptions, skill tooltips, or menu labels into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
+            CRITICAL: Completely IGNORE any text that is ALREADY written in ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}). Never repeat or rephrase ${settings.targetLanguage.labelRu} text.
             Ignore pure numbers, FPS counters, clocks, or percentages.
             $sourceInstruction
             Respond ONLY with valid JSON:
@@ -586,7 +679,7 @@ class TranslationEngineManager {
               "originalText": "extracted source text",
               "translatedText": "natural concise translation"
             }
-            If all readable text is already in ${settings.targetLanguage.code} or no meaningful text exists, set hasGameText to false.$hintLine
+            If all readable text is already in ${settings.targetLanguage.code} or no meaningful foreign text exists, set hasGameText to false.$hintLine
         """.trimIndent()
 
         val payload = JSONObject().apply {
@@ -660,6 +753,7 @@ class TranslationEngineManager {
 
         val systemPrompt = """
             You are a video game translator. Translate the extracted game screen text into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
+            CRITICAL: Ignore any segments that are ALREADY in ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}) or garbled OCR of ${settings.targetLanguage.labelRu} words.
             Keep the translation concise and natural.
             Respond ONLY with valid JSON (no markdown fences):
             {
@@ -667,7 +761,7 @@ class TranslationEngineManager {
               "detectedLanguage": "two-letter ISO code",
               "translatedText": "translated string"
             }
-            If the text is already in ${settings.targetLanguage.code}, set hasGameText to false.
+            If the text is already in ${settings.targetLanguage.code} or needs no translation, set hasGameText to false.
         """.trimIndent()
 
         val payload = JSONObject().apply {
@@ -729,9 +823,9 @@ class TranslationEngineManager {
 
         val systemPrompt = """
             You are a real-time video game UI and dialogue translator.
-            Translate each item into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
+            Translate each foreign-language item into ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}).
             Keep translations SHORT and concise so they fit nicely inside the original UI bounds.
-            If an item is already in ${settings.targetLanguage.code}, keep it unchanged.
+            CRITICAL: If an item is ALREADY in ${settings.targetLanguage.labelRu} (${settings.targetLanguage.code}), or looks like corrupted/garbled OCR of ${settings.targetLanguage.labelRu} words (e.g. Cyrillic misread as Latin), or is only numbers/symbols/units (like "1/1", "2/s", "150%"), return "" (empty string) for "translated" so it is skipped and NOT overlaid.
             Respond ONLY with valid JSON (no markdown fences):
             {
               "detectedLanguage": "two-letter ISO code like en, ja, ko",
@@ -781,7 +875,7 @@ class TranslationEngineManager {
     private suspend fun translateStringsWithDeepL(
         texts: List<String>,
         settings: HudSettings
-    ): Pair<String, List<String>> {
+    ): Pair<String, List<Pair<String, String>>> {
         val apiKey = requireKey(settings)
         val endpoint = resolveEndpoint(settings)
 
@@ -814,10 +908,11 @@ class TranslationEngineManager {
                     var detected = settings.sourceLanguage.badge
                     val translatedList = (0 until arr.length()).map { idx ->
                         val item = arr.getJSONObject(idx)
+                        val itemLang = item.optString("detected_source_language", detected)
                         if (idx == 0) {
-                            detected = item.optString("detected_source_language", detected)
+                            detected = itemLang
                         }
-                        item.optString("text", "")
+                        itemLang to item.optString("text", "")
                     }
                     detected to translatedList
                 }

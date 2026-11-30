@@ -44,6 +44,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.LiveTranslatorHub
 import com.example.data.SettingsRepository
+import com.example.engine.BlockStamp
 import com.example.engine.ScreenAnalysisOutcome
 import com.example.engine.TranslationEngineManager
 import com.example.engine.ZoneCropResult
@@ -308,7 +309,7 @@ class ScreenTranslatorService : Service() {
         }
         screenDensity = resources.displayMetrics.densityDpi
 
-        val maxDim = 960f
+        val maxDim = 2160f
         val scale = minOf(1f, maxDim / max(screenWidth, screenHeight).toFloat())
         captureWidth = max(240, (screenWidth * scale).roundToInt())
         captureHeight = max(240, (screenHeight * scale).roundToInt())
@@ -357,12 +358,16 @@ class ScreenTranslatorService : Service() {
         scanJob = serviceScope.launch {
             var lastVisualSig: ByteArray? = null
             var lastSeenRawText = ""
+            var lastBlockStamps: List<BlockStamp> = emptyList()
             var consecutiveErrors = 0
 
             while (isActive) {
-                val interval = currentSettings.scanIntervalMs.coerceIn(700L, 4000L)
+                val interval = currentSettings.scanIntervalMs.coerceIn(500L, 3000L)
                 if (isPaused) {
-                    delay(450L)
+                    lastVisualSig = null
+                    lastSeenRawText = ""
+                    lastBlockStamps = emptyList()
+                    delay(350L)
                     continue
                 }
 
@@ -374,7 +379,7 @@ class ScreenTranslatorService : Service() {
                     val outcome = runInPlaceCycle(
                         settingsSnapshot = settingsSnapshot,
                         lastVisualSig = lastVisualSig,
-                        lastSeenRawText = lastSeenRawText,
+                        lastBlockStamps = lastBlockStamps,
                         forceCapture = forced
                     )
                     if (outcome.error != null) {
@@ -384,7 +389,7 @@ class ScreenTranslatorService : Service() {
                     } else {
                         consecutiveErrors = 0
                         if (outcome.newVisualSig != null) lastVisualSig = outcome.newVisualSig
-                        if (outcome.newRawText != null) lastSeenRawText = outcome.newRawText
+                        if (outcome.newBlockStamps != null) lastBlockStamps = outcome.newBlockStamps
                         updateRunningState(isTranslating = false)
                         updateOverlayDot(isTranslating = false)
                     }
@@ -417,6 +422,7 @@ class ScreenTranslatorService : Service() {
     private data class CycleResult(
         val newVisualSig: ByteArray? = null,
         val newRawText: String? = null,
+        val newBlockStamps: List<BlockStamp>? = null,
         val error: String? = null
     )
 
@@ -449,8 +455,8 @@ class ScreenTranslatorService : Service() {
                 return CycleResult()
             }
 
-            // Short settle delay so typewriter text completes
-            delay(260L)
+            // Short settle delay so UI transition/typewriter completes
+            delay(130L)
             val settledBitmap = captureLatestBitmap()
             if (settledBitmap != null) {
                 val settledCrop = withContext(Dispatchers.Default) {
@@ -471,8 +477,9 @@ class ScreenTranslatorService : Service() {
             }
 
             val localText = engineManager.recognizeLocalText(
-                cropResult.bitmap,
-                settingsSnapshot.sourceLanguage.script
+                bitmap = cropResult.bitmap,
+                script = settingsSnapshot.sourceLanguage.script,
+                targetLanguage = settingsSnapshot.targetLanguage
             )
 
             val shouldTranslate = when {
@@ -526,7 +533,7 @@ class ScreenTranslatorService : Service() {
     private suspend fun runInPlaceCycle(
         settingsSnapshot: HudSettings,
         lastVisualSig: ByteArray?,
-        lastSeenRawText: String,
+        lastBlockStamps: List<BlockStamp>,
         forceCapture: Boolean
     ): CycleResult {
         val probeBitmap = captureLatestBitmap() ?: return CycleResult()
@@ -560,16 +567,17 @@ class ScreenTranslatorService : Service() {
                 return CycleResult()
             }
 
-            // Settle briefly, then hide patches for ~95ms to read unobstructed original game text
-            delay(240L)
+            // Settle briefly, hide patches, flush stale frame, and read clean original text
+            delay(120L)
             inPlaceOverlayView?.visibility = View.INVISIBLE
-            delay(95L)
+            runCatching { imageReader?.acquireLatestImage()?.close() }
+            delay(115L)
             val cleanBitmap = captureLatestBitmap()
             if (!serviceScope.isActive || isPaused || mediaProjection == null) {
                 inPlaceOverlayView?.clearPatches()
                 inPlaceOverlayView?.visibility = View.VISIBLE
                 cleanBitmap?.recycle()
-                return CycleResult()
+                return CycleResult(newBlockStamps = emptyList())
             }
             inPlaceOverlayView?.visibility = View.VISIBLE
 
@@ -594,17 +602,17 @@ class ScreenTranslatorService : Service() {
                 fullBitmapWidth = cleanCrop.fullBitmapWidth,
                 fullBitmapHeight = cleanCrop.fullBitmapHeight,
                 screenWidth = screenWidth,
-                screenHeight = screenHeight
+                screenHeight = screenHeight,
+                targetLanguage = settingsSnapshot.targetLanguage
             )
 
-            val combinedRawText = blocks.joinToString("\n") { it.text }.trim()
-            if (combinedRawText.isBlank()) {
+            if (blocks.isEmpty()) {
                 activePatchRects = emptyList()
                 inPlaceOverlayView?.clearPatches()
-                return CycleResult(newVisualSig = probeSig, newRawText = "")
+                return CycleResult(newVisualSig = probeSig, newBlockStamps = emptyList())
             }
 
-            if (!forceCapture && !engineManager.isTextSignificantlyDifferent(lastSeenRawText, combinedRawText)) {
+            if (!forceCapture && !engineManager.hasInPlaceBlocksChanged(lastBlockStamps, blocks)) {
                 return CycleResult(newVisualSig = probeSig)
             }
 
@@ -645,7 +653,10 @@ class ScreenTranslatorService : Service() {
                 probeSig
             }
 
-            return CycleResult(newVisualSig = nextProbeSig, newRawText = combinedRawText)
+            return CycleResult(
+                newVisualSig = nextProbeSig,
+                newBlockStamps = engineManager.buildBlockStamps(blocks)
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
